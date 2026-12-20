@@ -241,8 +241,8 @@ async function dispatch(request:Request, url:URL, env:Env, db:D1Database) {
   const path = url.pathname;
   const allow = methods.find(([pattern])=>pattern.test(path))?.[1];
   if (!allow) return miss();
-  if (request.method === 'OPTIONS') return new Response(null,{status:204,headers:{Allow:allow}});
-  if (!allow.split(', ').includes(request.method)) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allow}});
+  if (request.method === 'OPTIONS') return new Response(null,{status:204,headers:{Allow:allow,...corsHeaders()}});
+  if (!allow.split(', ').includes(request.method)) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allow,...corsHeaders()}});
   const cal:CalEnv = {CAL_DB:db,CAL_ENABLED:env.CAL_ENABLED,CAL_WEBHOOK_SECRET:env.CAL_WEBHOOK_SECRET,
     CAL_LEGACY_WEBHOOK_ENABLED:env.CAL_LEGACY_WEBHOOK_ENABLED};
   if (path === '/api/health') return handleCalHealth(cal);
@@ -281,7 +281,9 @@ export default {
         out.headers.set('Cache-Control','private, no-store');
         out.headers.set('Referrer-Policy','no-referrer');
         out.headers.set('X-Content-Type-Options','nosniff');
-        out.headers.delete('Access-Control-Allow-Origin');
+        // Native app (Capacitor origin) is cross-origin; the API is token-authenticated
+        // (no cookies), so a blanket allow-origin restores the pre-swap CORS contract.
+        out.headers.set('Access-Control-Allow-Origin','*');
         return out;
       }
     } else {

@@ -59,6 +59,21 @@ test('Cal mode does not mount reset or legacy intake; no account on bootstrap',a
  expect((await call('/api/cal/verify-reset','POST')).status).toBe(404);
  expect((await (await call('/api/bootstrap')).json()).intakeToken).toBeNull();
 });
+test('CORS: native app origin can read API responses and preflights pass',async()=>{
+ // Regression (2026-12-20): wrapper stripped allow-origin and the method gate
+ // answered preflights without CORS headers -> Capacitor app got "Failed to fetch".
+ const h=await call('/api/health');
+ expect(h.status).toBe(200);
+ expect(h.headers.get('access-control-allow-origin')).toBe('*');
+ expect(h.headers.get('access-control-allow-methods')).toContain('POST');
+ const pre=await call('/api/notary/register','OPTIONS');
+ expect(pre.status).toBe(204);
+ expect(pre.headers.get('access-control-allow-origin')).toBe('*');
+ expect(pre.headers.get('access-control-allow-headers')).toContain('X-Notary-Token');
+ expect(pre.headers.get('allow')).toContain('POST');
+ const m405=await call('/api/cal/platform','POST');
+ expect(m405.headers.get('access-control-allow-origin')).toBe('*');
+});
 
 // ---- Journal-only mode (no CAL_DB, no CAL_ENABLED) ----
 const journalEnv={ ASSETS:{fetch:async()=>new Response('spa shell')} } as any;
