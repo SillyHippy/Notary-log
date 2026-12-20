@@ -5,7 +5,7 @@
       "namespace": "android_app",
       "package_name": "com.notarylog.app",
       "sha256_cert_fingerprints": [
-        "TBD_RELEASE_CERT_SHA256_FINGERPRINT__REPLACE_WITH_PLAY_APP_SIGNING_OR_RELEASE_KEYSTORE_CERT__NEVER_A_DEBUG_CERT"
+        "68:F9:EC:D2:5A:72:AD:AB:66:59:4E:D6:BB:6A:7E:34:92:82:EB:DF:C6:63:E2:EC:EE:EE:0B:51:18:99:7D:FD"
       ]
     },
     "relation_extensions": {
