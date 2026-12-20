@@ -20,5 +20,5 @@ run_worker_first = ["/api/*", "/.well-known/*"]
 [vars]
 CAL_ENABLED = "1"
 # Default safe mode: enable new authorizations only after provider and callback verification.
-CAL_OAUTH_ENABLED = "0"
-CAL_LEGACY_WEBHOOK_ENABLED = "0"
+CAL_OAUTH_ENABLED = "1"
+CAL_LEGACY_WEBHOOK_ENABLED = "1"
