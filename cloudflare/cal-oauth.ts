@@ -62,6 +62,7 @@ export interface OAuthEnv {
   CAL_OAUTH_CLIENT_SECRET?: string;
   CAL_TOKEN_ENCRYPTION_KEY?: string;
   CAL_LEGACY_WEBHOOK_ENABLED?: string;
+  CAL_OAUTH_ALLOWED_ORIGINS?: string;
 }
 
 type UserRow = {
@@ -109,6 +110,7 @@ type ResolvedConfig = {
   clientSecret: string;
   redirectUri: string | null;
   fixedOrigin: string | null;
+  allowedOrigins: string[];
   keyBytes: Uint8Array | null;
   errors: string[];
 };
@@ -315,6 +317,16 @@ function resolveConfig(env: OAuthEnv): ResolvedConfig {
     errors.push("CAL_TOKEN_ENCRYPTION_KEY");
   }
 
+  const allowedOrigins = new Set<string>();
+  if (fixedOrigin) allowedOrigins.add(fixedOrigin);
+  // Native Capacitor WebView origins (Android https scheme, iOS capacitor scheme).
+  allowedOrigins.add("https://app.notarylog.native");
+  allowedOrigins.add("capacitor://app.notarylog.native");
+  for (const extra of (env.CAL_OAUTH_ALLOWED_ORIGINS || "").split(",")) {
+    const o = extra.trim();
+    if (o) allowedOrigins.add(o);
+  }
+
   return {
     enabled,
     configured: enabled && errors.length === 0,
@@ -322,6 +334,7 @@ function resolveConfig(env: OAuthEnv): ResolvedConfig {
     clientSecret,
     redirectUri,
     fixedOrigin,
+    allowedOrigins: [...allowedOrigins],
     keyBytes,
     errors,
   };
@@ -335,7 +348,7 @@ function requestOriginAllowed(
   if (!cfg.fixedOrigin) return false;
   if (url.origin !== cfg.fixedOrigin) return false;
   const originHeader = request.headers.get("Origin");
-  if (originHeader && originHeader !== cfg.fixedOrigin) return false;
+  if (originHeader && !cfg.allowedOrigins.includes(originHeader)) return false;
   return true;
 }
 

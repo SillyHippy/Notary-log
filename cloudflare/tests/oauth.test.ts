@@ -214,6 +214,33 @@ describe("status, auth, config and origin", () => {
     expect(crossOriginHeader.status).toBe(403);
   });
 
+  test("native WebView origins are allowed (Android + iOS)", async () => {
+    const { d1 } = makeDb();
+    const env = makeEnv(d1);
+    for (const nativeOrigin of ["https://app.notarylog.native", "capacitor://app.notarylog.native"]) {
+      const res = await route(env, "/api/cal/oauth/status", {
+        token: TOKEN_A,
+        headers: { Origin: nativeOrigin },
+      });
+      expect(res.status).toBe(200);
+    }
+  });
+
+  test("extra allowed origins env var is honored and unknown origins stay blocked", async () => {
+    const { d1 } = makeDb();
+    const env = makeEnv(d1, { CAL_OAUTH_ALLOWED_ORIGINS: "https://custom.example" });
+    const allowed = await route(env, "/api/cal/oauth/status", {
+      token: TOKEN_A,
+      headers: { Origin: "https://custom.example" },
+    });
+    expect(allowed.status).toBe(200);
+    const blocked = await route(env, "/api/cal/oauth/status", {
+      token: TOKEN_A,
+      headers: { Origin: "https://other.example" },
+    });
+    expect(blocked.status).toBe(403);
+  });
+
   test("disabled oauth: status is authenticated JSON, start is typed 503", async () => {
     const { d1 } = makeDb();
     const env = makeEnv(d1, { CAL_OAUTH_ENABLED: undefined });
