@@ -1,370 +1,527 @@
-/// <reference types="@cloudflare/workers-types" />
 /**
- * Cal.com OAuth for Cloudflare Workers (D1).
- * Ported from the working Bun reference server/cal-oauth.ts.
- * Wire formats preserved: token blobs are base64(iv|tag|ciphertext) AES-256-GCM;
- * state is base64url(payloadJson).base64url(hmac-sha256) with one-use DB mirror.
+ * Cal.com OAuth (Workers + D1) — isolated recovery implementation.
+ *
+ * Contract:
+ *   handleCalOAuthRoutes(request, url, env): Promise<Response | null>
+ *
+ * Security properties:
+ *  - Auth via X-Notary-Token only (no query token, no Authorization-only).
+ *  - Strict request origin equal to the validated CAL_OAUTH_REDIRECT_URI origin.
+ *  - Opaque single-use state rows in nl_cal_states (integer epoch ms expiry),
+ *    bound to owner + fixed origin + web/native return choice, consumed atomically.
+ *  - Tokens encrypted with Workers Web Crypto AES-GCM, AAD bound to owner + origin.
+ *  - Per-owner webhook_secret stored on nl_cal_connections; never returned.
+ *  - No legacy shared-secret copy; legacy flag is reported only as a boolean.
  */
-
-export type OAuthCfg = {
-  CAL_DB: D1Database;
-  CAL_OAUTH_ENABLED?: string;
-  CAL_OAUTH_CLIENT_ID?: string;
-  CAL_OAUTH_CLIENT_SECRET?: string;
-  CAL_OAUTH_REDIRECT_URI?: string;
-  CAL_TOKEN_ENCRYPTION_KEY?: string;
-  CAL_WEBHOOK_SECRET?: string;
-};
-
-type ZoUser = { id: string; name: string; email: string };
 
 const CAL_AUTH_URL = "https://app.cal.com/auth/oauth2/authorize";
 const CAL_TOKEN_URL = "https://api.cal.com/v2/auth/oauth2/token";
 const CAL_API = "https://api.cal.com/v2";
 const CAL_API_VERSION = "2024-08-13";
-const DEFAULT_SCOPES =
+const CAL_SCOPES =
   "PROFILE_READ EVENT_TYPE_READ BOOKING_READ WEBHOOK_READ WEBHOOK_WRITE";
-const STATE_TTL_MS = 30 * 60 * 1000;
+const WEBHOOK_PATH = "/api/cal/webhook";
+const WEBHOOK_TRIGGERS = [
+  "BOOKING_CREATED",
+  "BOOKING_CANCELLED",
+  "BOOKING_RESCHEDULED",
+  "BOOKING_REQUESTED",
+  "BOOKING_REJECTED",
+];
+const STATE_TTL_MS = 10 * 60 * 1000;
+const REFRESH_SKEW_MS = 60 * 1000;
+const REFRESH_LOCK_STALE_MS = 60 * 1000;
+const RETURN_WEB = "web";
+const RETURN_NATIVE = "native";
+export const CAL_OAUTH_NATIVE_RETURN_URL = "notarylog://oauth/return";
 
-type OAuthEnv = {
-  clientId: string;
-  clientSecret: string;
-  redirectUri: string;
-  scopes: string;
-  keyBytes: Uint8Array | null;
-  configured: boolean;
-};
+const RESERVED_SLUGS = new Set([
+  "api",
+  "book",
+  "intake",
+  "settings",
+  "admin",
+  "entry",
+  "journal",
+  "requests",
+  "bookings",
+  "reports",
+  "privacy",
+  "terms",
+  "assets",
+]);
 
-function corsHeaders(): Record<string, string> {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers":
-      "Authorization, Content-Type, X-Notary-Token",
-  };
+export interface OAuthEnv {
+  CAL_DB: D1Database;
+  CAL_OAUTH_ENABLED?: string;
+  CAL_OAUTH_REDIRECT_URI?: string;
+  CAL_OAUTH_CLIENT_ID?: string;
+  CAL_OAUTH_CLIENT_SECRET?: string;
+  CAL_TOKEN_ENCRYPTION_KEY?: string;
+  CAL_LEGACY_WEBHOOK_ENABLED?: string;
 }
 
-function json(data: unknown, status = 200, extra: Record<string, string> = {}) {
+type UserRow = {
+  id: string;
+  name: string;
+  email: string;
+  slug: string | null;
+  cal_username: string | null;
+  cal_booking_url: string | null;
+  display_name: string | null;
+};
+
+type ConnectionRow = {
+  user_id: string;
+  provider_id: string;
+  username: string;
+  vault: string;
+  webhook_secret: string;
+  webhook_id: string;
+  connected_at: string;
+  expires_at: number | null;
+  scope: string | null;
+  refresh_lock: number;
+};
+
+type VaultData = {
+  v: 2;
+  accessToken: string;
+  refreshToken: string | null;
+  expiresAt: number;
+  scope: string | null;
+  providerId: string;
+  username: string;
+  webhookId: string;
+  webhookSecret: string;
+  calBookingUrl: string;
+  slug: string;
+  connectedAt: string;
+};
+
+type ResolvedConfig = {
+  enabled: boolean;
+  configured: boolean;
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string | null;
+  fixedOrigin: string | null;
+  keyBytes: Uint8Array | null;
+  errors: string[];
+};
+
+class OAuthError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly status = 400,
+  ) {
+    super(message);
+  }
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function json(
+  data: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...corsHeaders(), ...extra },
+    headers: { "Content-Type": "application/json", ...extraHeaders },
   });
 }
 
-function b64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+function errorJson(
+  status: number,
+  code: string,
+  error: string,
+  extra: Record<string, unknown> = {},
+  extraHeaders: Record<string, string> = {},
+): Response {
+  return json({ error, code, ...extra }, status, extraHeaders);
 }
 
-function bytesToB64(b: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
-  return btoa(s);
+function redirect(location: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: { Location: location, "Cache-Control": "no-store" },
+  });
 }
 
-function concatBytes(...parts: Uint8Array[]): Uint8Array {
-  const total = parts.reduce((n, p) => n + p.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
 
-function getOAuthEnv(cfg: OAuthCfg): OAuthEnv {
-  const clientId = (cfg.CAL_OAUTH_CLIENT_ID || "").trim();
-  const clientSecret = (cfg.CAL_OAUTH_CLIENT_SECRET || "").trim();
-  const redirectUri =
-    (cfg.CAL_OAUTH_REDIRECT_URI || "").trim() ||
-    "https://notarylog.net/api/cal/oauth/callback";
-  let keyBytes: Uint8Array | null = null;
-  const keyRaw = (cfg.CAL_TOKEN_ENCRYPTION_KEY || "").trim();
-  if (keyRaw) {
-    try {
-      if (/^[0-9a-fA-F]{64}$/.test(keyRaw)) {
-        const out = new Uint8Array(32);
-        for (let i = 0; i < 32; i++) {
-          out[i] = parseInt(keyRaw.substr(i * 2, 2), 16);
-        }
-        keyBytes = out;
-      } else {
-        const b = b64ToBytes(keyRaw);
-        if (b.length === 32) keyBytes = b;
-      }
-    } catch {
-      keyBytes = null;
-    }
-  }
-  return {
-    clientId,
-    clientSecret,
-    redirectUri,
-    scopes: DEFAULT_SCOPES,
-    keyBytes,
-    configured: !!(clientId && clientSecret && keyBytes),
-  };
+function bytesToHex(bytes: Uint8Array): string {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function sha256Bytes(input: string): Promise<Uint8Array> {
-  const d = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(input),
-  );
-  return new Uint8Array(d);
+function randomHex(byteCount: number): string {
+  const b = new Uint8Array(byteCount);
+  crypto.getRandomValues(b);
+  return bytesToHex(b);
 }
 
-async function deriveKey(env: OAuthEnv): Promise<CryptoKey> {
-  // Prefer configured key; fall back to a key derived from the client secret.
-  const raw = env.keyBytes
-    ? env.keyBytes
-    : await sha256Bytes(`notary-log-cal:${env.clientSecret || "notary-log-cal-oauth"}`);
-  return crypto.subtle.importKey(
-    "raw",
-    raw as unknown as ArrayBuffer,
-    { name: "AES-GCM" },
-    false,
-    ["encrypt", "decrypt"],
-  );
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-/** AES-256-GCM encrypt → base64(iv|tag|ciphertext) — same wire format as the Bun host. */
-export async function encryptToken(
-  plaintext: string,
-  env: OAuthEnv,
-): Promise<string> {
-  const key = await deriveKey(env);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: iv as unknown as BufferSource, tagLength: 128 },
-      key,
-      new TextEncoder().encode(plaintext),
-    ),
-  );
-  // WebCrypto output = ciphertext||tag; reference format = iv|tag|ciphertext
-  const tag = ct.subarray(ct.length - 16);
-  const data = ct.subarray(0, ct.length - 16);
-  return bytesToB64(concatBytes(iv, tag, data));
-}
-
-export async function decryptToken(
-  payload: string,
-  env: OAuthEnv,
-): Promise<string> {
-  const buf = b64ToBytes(payload);
-  if (buf.length < 12 + 16 + 1) throw new Error("Invalid token blob");
-  const iv = buf.subarray(0, 12);
-  const tag = buf.subarray(12, 28);
-  const data = buf.subarray(28);
-  const key = await deriveKey(env);
-  const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as unknown as BufferSource, tagLength: 128 },
-    key,
-    concatBytes(data, tag) as unknown as BufferSource,
-  );
-  return new TextDecoder().decode(pt);
-}
-
-function b64urlEncode(bytes: Uint8Array): string {
-  return bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function b64urlDecode(s: string): Uint8Array {
-  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
-  return b64ToBytes(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
-}
-
-async function stateSigningKey(env: OAuthEnv): Promise<CryptoKey> {
-  const material = [
-    env.clientSecret || "",
-    env.keyBytes ? bytesToB64(env.keyBytes) : "",
-    "notary-log-oauth-state-v1",
-  ].join(":");
-  const raw = await sha256Bytes(material);
-  return crypto.subtle.importKey(
-    "raw",
-    raw as unknown as ArrayBuffer,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-}
-
-async function createSignedState(
-  userToken: string,
-  env: OAuthEnv,
-): Promise<string> {
-  const payload = JSON.stringify({ t: userToken, exp: Date.now() + STATE_TTL_MS });
-  const key = await stateSigningKey(env);
-  const sig = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      new TextEncoder().encode(b64urlEncode(new TextEncoder().encode(payload))),
-    ),
-  );
-  return `${b64urlEncode(new TextEncoder().encode(payload))}.${b64urlEncode(sig)}`;
-}
-
-async function verifySignedState(
-  state: string,
-  env: OAuthEnv,
-): Promise<{ t: string; exp: number } | null> {
-  const dot = state.indexOf(".");
-  if (dot <= 0) return null;
-  const payloadB = state.slice(0, dot);
-  const sigB = state.slice(dot + 1);
+function base64UrlToBytes(input: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(input)) return null;
+  const b64 =
+    input.replace(/-/g, "+").replace(/_/g, "/") +
+    "=".repeat((4 - (input.length % 4)) % 4);
   try {
-    const key = await stateSigningKey(env);
-    const expected = new Uint8Array(
-      await crypto.subtle.sign(
-        "HMAC",
-        key,
-        new TextEncoder().encode(payloadB),
-      ),
-    );
-    const got = b64urlDecode(sigB);
-    if (got.length !== expected.length) return null;
-    let diff = 0;
-    for (let i = 0; i < got.length; i++) diff |= got[i] ^ expected[i];
-    if (diff !== 0) return null;
-    const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(payloadB))) as {
-      t?: string;
-      exp?: number;
-    };
-    if (!payload.t || typeof payload.exp !== "number") return null;
-    return { t: payload.t, exp: payload.exp };
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
   } catch {
     return null;
   }
 }
 
-function getNotaryToken(request: Request, url: URL): string {
-  const h =
-    request.headers.get("X-Notary-Token") ||
-    request.headers.get("Authorization") ||
-    "";
-  if (h.toLowerCase().startsWith("bearer ")) return h.slice(7).trim();
-  if (h && !h.includes(" ")) return h.trim();
-  return (url.searchParams.get("key") || "").trim();
+function resolveConfig(env: OAuthEnv): ResolvedConfig {
+  const errors: string[] = [];
+  const enabled = env.CAL_OAUTH_ENABLED === "1";
+
+  const clientId = (env.CAL_OAUTH_CLIENT_ID || "").trim();
+  const clientSecret = (env.CAL_OAUTH_CLIENT_SECRET || "").trim();
+  if (!clientId) errors.push("CAL_OAUTH_CLIENT_ID");
+  if (!clientSecret) errors.push("CAL_OAUTH_CLIENT_SECRET");
+
+  let redirectUri: string | null = null;
+  let fixedOrigin: string | null = null;
+  const redirectRaw = (env.CAL_OAUTH_REDIRECT_URI || "").trim();
+  if (!redirectRaw) {
+    errors.push("CAL_OAUTH_REDIRECT_URI");
+  } else {
+    try {
+      const u = new URL(redirectRaw);
+      const ok =
+        u.protocol === "https:" &&
+        !u.username &&
+        !u.password &&
+        !u.search &&
+        !u.hash &&
+        u.pathname.endsWith("/api/cal/oauth/callback");
+      if (ok) {
+        redirectUri = u.toString();
+        fixedOrigin = u.origin;
+      } else {
+        errors.push("CAL_OAUTH_REDIRECT_URI");
+      }
+    } catch {
+      errors.push("CAL_OAUTH_REDIRECT_URI");
+    }
+  }
+
+  const keyRaw = (env.CAL_TOKEN_ENCRYPTION_KEY || "").trim();
+  let keyBytes: Uint8Array | null = null;
+  if (/^[0-9a-fA-F]{64}$/.test(keyRaw)) {
+    keyBytes = hexToBytes(keyRaw);
+  } else {
+    errors.push("CAL_TOKEN_ENCRYPTION_KEY");
+  }
+
+  return {
+    enabled,
+    configured: enabled && errors.length === 0,
+    clientId,
+    clientSecret,
+    redirectUri,
+    fixedOrigin,
+    keyBytes,
+    errors,
+  };
 }
 
-async function validateToken(
-  db: D1Database,
-  token: string,
-): Promise<ZoUser | null> {
+function requestOriginAllowed(
+  request: Request,
+  url: URL,
+  cfg: ResolvedConfig,
+): boolean {
+  if (!cfg.fixedOrigin) return false;
+  if (url.origin !== cfg.fixedOrigin) return false;
+  const originHeader = request.headers.get("Origin");
+  if (originHeader && originHeader !== cfg.fixedOrigin) return false;
+  return true;
+}
+
+async function authenticate(
+  env: OAuthEnv,
+  request: Request,
+): Promise<UserRow | null> {
+  const token = (request.headers.get("X-Notary-Token") || "").trim();
   if (!token) return null;
-  const row = await db
-    .prepare("SELECT id, name, email FROM users WHERE token = ?")
-    .bind(token)
-    .first<ZoUser>();
-  return row ?? null;
+  return (
+    (await env.CAL_DB.prepare(
+      `SELECT id, name, email, slug, cal_username, cal_booking_url, display_name
+       FROM users WHERE token = ?`,
+    )
+      .bind(token)
+      .first<UserRow>()) || null
+  );
+}
+
+function vaultAad(ownerId: string, origin: string): Uint8Array {
+  return enc.encode(`nl-cal-oauth:v2|owner:${ownerId}|origin:${origin}`);
+}
+
+async function importVaultKey(keyBytes: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+}
+
+async function encryptVault(
+  key: CryptoKey,
+  aad: Uint8Array,
+  data: VaultData,
+): Promise<string> {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad },
+    key,
+    enc.encode(JSON.stringify(data)),
+  );
+  const ctBytes = new Uint8Array(ct);
+  const out = new Uint8Array(iv.length + ctBytes.length);
+  out.set(iv, 0);
+  out.set(ctBytes, iv.length);
+  return bytesToBase64Url(out);
+}
+
+async function decryptVault(
+  key: CryptoKey,
+  aad: Uint8Array,
+  payload: string,
+): Promise<VaultData | null> {
+  const raw = base64UrlToBytes(payload);
+  if (!raw || raw.length < 12 + 16 + 2) return null;
+  const iv = raw.subarray(0, 12);
+  const ct = raw.subarray(12);
+  try {
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: aad },
+      key,
+      ct,
+    );
+    const parsed = JSON.parse(dec.decode(pt)) as Partial<VaultData>;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.v !== 2) return null;
+    if (typeof parsed.accessToken !== "string" || !parsed.accessToken) {
+      return null;
+    }
+    if (typeof parsed.providerId !== "string" || !parsed.providerId) {
+      return null;
+    }
+    if (typeof parsed.username !== "string" || !parsed.username) {
+      return null;
+    }
+    if (typeof parsed.webhookSecret !== "string") return null;
+    return {
+      v: 2,
+      accessToken: parsed.accessToken,
+      refreshToken:
+        typeof parsed.refreshToken === "string" ? parsed.refreshToken : null,
+      expiresAt:
+        typeof parsed.expiresAt === "number" && Number.isFinite(parsed.expiresAt)
+          ? parsed.expiresAt
+          : 0,
+      scope: typeof parsed.scope === "string" ? parsed.scope : null,
+      providerId: parsed.providerId,
+      username: parsed.username,
+      webhookId:
+        typeof parsed.webhookId === "string" ? parsed.webhookId : "",
+      webhookSecret: parsed.webhookSecret,
+      calBookingUrl:
+        typeof parsed.calBookingUrl === "string" &&
+        parsed.calBookingUrl.startsWith("https://cal.com/")
+          ? parsed.calBookingUrl
+          : `https://cal.com/${parsed.username}`,
+      slug: typeof parsed.slug === "string" ? parsed.slug : "",
+      connectedAt:
+        typeof parsed.connectedAt === "string" && parsed.connectedAt
+          ? parsed.connectedAt
+          : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function isValidSlug(slug: string): boolean {
   if (!slug || slug.length < 2 || slug.length > 48) return false;
-  return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(slug);
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(slug)) return false;
+  if (RESERVED_SLUGS.has(slug)) return false;
+  return true;
 }
 
-function requestOrigin(request: Request, url: URL): string {
-  const host =
-    request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || url.host;
-  return `https://${host}`;
+function slugifyUsername(username: string): string {
+  return username
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 48);
 }
 
-function settingsRedirect(
-  request: Request,
-  url: URL,
-  query: Record<string, string>,
-): Response {
-  const q = new URLSearchParams(query);
-  return new Response(null, {
-    status: 302,
-    headers: { Location: `${requestOrigin(request, url)}/settings?${q.toString()}` },
-  });
+function normalizeCalUsername(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const u = raw.trim().toLowerCase();
+  if (!u || u.length > 64) return null;
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(u)) return null;
+  return u;
 }
 
-type Tokens = {
+type TokenSet = {
   access_token: string;
-  refresh_token?: string;
-  expires_in?: number;
-  scope?: string;
+  refresh_token: string | null;
+  expires_in: number;
+  scope: string | null;
 };
 
-type TokenResponse = {
+type TokenBody = {
   access_token?: string;
   refresh_token?: string;
   expires_in?: number;
   scope?: string;
-  data?: TokenResponse;
-  message?: string;
+  data?: TokenBody;
   error?: string;
+  message?: string;
 };
 
-function unwrapTokens(body: TokenResponse): Tokens {
+function unwrapTokenBody(body: TokenBody): TokenSet {
   const t = body.data && body.data.access_token ? body.data : body;
-  if (!t.access_token) throw new Error("Token response missing access_token");
+  if (!t.access_token) {
+    throw new OAuthError(
+      "Token response missing access_token",
+      "exchange_failed",
+      502,
+    );
+  }
   return {
     access_token: t.access_token,
-    refresh_token: t.refresh_token,
-    expires_in: typeof t.expires_in === "number" ? t.expires_in : undefined,
-    scope: t.scope,
+    refresh_token:
+      typeof t.refresh_token === "string" && t.refresh_token
+        ? t.refresh_token
+        : null,
+    expires_in:
+      typeof t.expires_in === "number" && t.expires_in > 0
+        ? t.expires_in
+        : 3600,
+    scope: typeof t.scope === "string" ? t.scope : null,
   };
 }
 
-async function exchangeCode(env: OAuthEnv, code: string): Promise<Tokens> {
-  const res = await fetch(CAL_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      client_id: env.clientId,
-      client_secret: env.clientSecret,
+async function postToken(
+  cfg: ResolvedConfig,
+  payload: Record<string, unknown>,
+  failureCode: "exchange_failed" | "refresh_failed",
+): Promise<TokenSet> {
+  let res: Response;
+  try {
+    res = await fetch(CAL_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new OAuthError("Cal token endpoint unreachable", failureCode, 502);
+  }
+  let body: TokenBody = {};
+  try {
+    body = (await res.json()) as TokenBody;
+  } catch {
+    body = {};
+  }
+  if (!res.ok) {
+    const providerError =
+      typeof body.error === "string"
+        ? body.error
+        : typeof body.message === "string"
+          ? body.message
+          : `Provider status ${res.status}`;
+    throw new OAuthError(providerError, failureCode, res.status);
+  }
+  return unwrapTokenBody(body);
+}
+
+async function exchangeCode(
+  cfg: ResolvedConfig,
+  code: string,
+): Promise<TokenSet> {
+  return postToken(
+    cfg,
+    {
+      client_id: cfg.clientId,
+      client_secret: cfg.clientSecret,
       grant_type: "authorization_code",
       code,
-      redirect_uri: env.redirectUri,
-    }),
-  });
-  const body = (await res.json().catch(() => ({}))) as TokenResponse;
-  if (!res.ok) {
-    throw new Error(body.message || body.error || `Token exchange failed (${res.status})`);
-  }
-  return unwrapTokens(body);
+      redirect_uri: cfg.redirectUri,
+    },
+    "exchange_failed",
+  );
 }
 
-async function refreshAccessToken(env: OAuthEnv, refreshToken: string): Promise<Tokens> {
-  const res = await fetch(CAL_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      client_id: env.clientId,
-      client_secret: env.clientSecret,
+async function refreshTokens(
+  cfg: ResolvedConfig,
+  refreshToken: string,
+): Promise<TokenSet> {
+  return postToken(
+    cfg,
+    {
+      client_id: cfg.clientId,
+      client_secret: cfg.clientSecret,
       grant_type: "refresh_token",
       refresh_token: refreshToken,
-    }),
-  });
-  const body = (await res.json().catch(() => ({}))) as TokenResponse;
-  if (!res.ok) {
-    throw new Error(body.message || body.error || `Refresh failed (${res.status})`);
-  }
-  return unwrapTokens(body);
+    },
+    "refresh_failed",
+  );
 }
 
-async function calApiGet(accessToken: string, path: string): Promise<unknown> {
-  const res = await fetch(`${CAL_API}${path}`, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "cal-api-version": CAL_API_VERSION,
-      "Content-Type": "application/json",
-    },
-  });
+function isInvalidGrant(err: unknown): boolean {
+  if (!(err instanceof OAuthError)) return false;
+  const text = `${err.code} ${err.message}`;
+  return /invalid_grant|revoked|expired/i.test(text);
+}
+
+async function calApiGet(
+  accessToken: string,
+  path: string,
+): Promise<unknown> {
+  let res: Response;
+  try {
+    res = await fetch(`${CAL_API}${path}`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "cal-api-version": CAL_API_VERSION,
+        "Content-Type": "application/json",
+      },
+    });
+  } catch {
+    throw new OAuthError("Cal API unreachable", "provider_unreachable", 502);
+  }
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = (body as { message?: string }).message || `Cal API ${path} failed (${res.status})`;
-    throw new Error(msg);
+    throw new OAuthError(
+      (body as { message?: string }).message ||
+        `Cal API ${path} failed (${res.status})`,
+      "provider_error",
+      res.status,
+    );
   }
   return body;
 }
@@ -374,645 +531,950 @@ async function calApiPost(
   path: string,
   payload: unknown,
 ): Promise<unknown> {
-  const res = await fetch(`${CAL_API}${path}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "cal-api-version": CAL_API_VERSION,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${CAL_API}${path}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "cal-api-version": CAL_API_VERSION,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new OAuthError("Cal API unreachable", "provider_unreachable", 502);
+  }
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg =
-      (body as { message?: string }).message || `Cal API POST ${path} failed (${res.status})`;
-    throw new Error(msg);
+    throw new OAuthError(
+      (body as { message?: string }).message ||
+        `Cal API POST ${path} failed (${res.status})`,
+      "provider_error",
+      res.status,
+    );
   }
   return body;
 }
 
-function expiresAtIso(expiresIn?: number): string {
-  const sec = expiresIn && expiresIn > 0 ? expiresIn : 3600;
-  return new Date(Date.now() + sec * 1000).toISOString();
-}
-
-async function storeTokens(
-  db: D1Database,
-  userToken: string,
-  env: OAuthEnv,
-  tokens: Tokens,
-): Promise<void> {
-  const accessEnc = await encryptToken(tokens.access_token, env);
-  const refreshEnc = tokens.refresh_token ? await encryptToken(tokens.refresh_token, env) : null;
-  const exp = expiresAtIso(tokens.expires_in);
-  const now = new Date().toISOString();
-  if (refreshEnc) {
-    await db
-      .prepare(
-        `UPDATE users SET
-          cal_oauth_access_token_enc = ?, cal_oauth_refresh_token_enc = ?,
-          cal_oauth_expires_at = ?, cal_oauth_scope = ?,
-          cal_oauth_connected_at = COALESCE(cal_oauth_connected_at, ?), updated_at = ?
-         WHERE token = ?`,
-      )
-      .bind(accessEnc, refreshEnc, exp, tokens.scope || env.scopes, now, now, userToken)
-      .run();
-  } else {
-    await db
-      .prepare(
-        `UPDATE users SET
-          cal_oauth_access_token_enc = ?, cal_oauth_expires_at = ?, cal_oauth_scope = ?,
-          cal_oauth_connected_at = COALESCE(cal_oauth_connected_at, ?), updated_at = ?
-         WHERE token = ?`,
-      )
-      .bind(accessEnc, exp, tokens.scope || env.scopes, now, now, userToken)
-      .run();
-  }
-}
-
-async function getValidAccessToken(
-  db: D1Database,
-  userToken: string,
-  env: OAuthEnv,
-): Promise<string | null> {
-  const row = await db
-    .prepare(
-      `SELECT cal_oauth_access_token_enc, cal_oauth_refresh_token_enc, cal_oauth_expires_at
-       FROM users WHERE token = ?`,
-    )
-    .bind(userToken)
-    .first<{
-      cal_oauth_access_token_enc: string | null;
-      cal_oauth_refresh_token_enc: string | null;
-      cal_oauth_expires_at: string | null;
-    }>();
-  if (!row?.cal_oauth_access_token_enc) return null;
-  const expMs = row.cal_oauth_expires_at ? Date.parse(row.cal_oauth_expires_at) : 0;
-  const needsRefresh = !expMs || expMs < Date.now() + 60_000;
-  if (!needsRefresh) {
-    try {
-      return await decryptToken(row.cal_oauth_access_token_enc, env);
-    } catch {
-      return null;
-    }
-  }
-  if (!row.cal_oauth_refresh_token_enc) {
-    try {
-      return await decryptToken(row.cal_oauth_access_token_enc, env);
-    } catch {
-      return null;
-    }
-  }
-  try {
-    const refresh = await decryptToken(row.cal_oauth_refresh_token_enc, env);
-    const tokens = await refreshAccessToken(env, refresh);
-    await storeTokens(db, userToken, env, tokens);
-    return tokens.access_token;
-  } catch {
-    return null;
-  }
-}
-
-function extractProfile(meBody: unknown): {
-  username: string | null;
-  userId: string | null;
+function extractProfile(body: unknown): {
+  providerId: string;
+  username: string;
   name: string | null;
-} {
-  const root = meBody as {
+} | null {
+  const root = (body || {}) as {
     data?: Record<string, unknown>;
-    username?: string;
-    id?: number | string;
-    name?: string;
+    id?: unknown;
+    username?: unknown;
   };
   const d = (root.data || root) as Record<string, unknown>;
-  const username =
-    typeof d.username === "string"
-      ? d.username
-      : typeof root.username === "string"
-        ? root.username
-        : null;
-  const idRaw = d.id ?? root.id;
-  const userId = idRaw === undefined || idRaw === null ? null : String(idRaw);
-  const name =
-    typeof d.name === "string" ? d.name : typeof root.name === "string" ? root.name : null;
-  return { username, userId, name };
-}
-
-function extractEventTypes(
-  body: unknown,
-): Array<{ id: number; slug: string }> {
-  const root = body as { data?: unknown };
-  const list = Array.isArray(root.data) ? root.data : Array.isArray(body) ? body : [];
-  const out: Array<{ id: number; slug: string }> = [];
-  for (const item of list as Array<Record<string, unknown>>) {
-    const id = Number(item.id);
-    const slug = typeof item.slug === "string" ? item.slug : "";
-    if (!Number.isFinite(id) || !slug) continue;
-    out.push({ id, slug });
-  }
-  return out;
-}
-
-async function applyProfileAndBookingUrl(
-  db: D1Database,
-  userToken: string,
-  accessToken: string,
-): Promise<{ username: string | null; eventTypes: number; reclaimed: boolean }> {
-  const me = await calApiGet(accessToken, "/me");
-  const profile = extractProfile(me);
-  let eventTypes: Array<{ id: number; slug: string }> = [];
-  try {
-    eventTypes = extractEventTypes(await calApiGet(accessToken, "/event-types"));
-  } catch {
-    /* non-fatal */
-  }
-  const username = profile.username?.toLowerCase() || null;
-  let bookingUrl: string | null = null;
-  let eventSlug: string | null = null;
-  let defaultEventId: number | null = null;
-  if (username && eventTypes.length === 1) {
-    eventSlug = eventTypes[0].slug;
-    defaultEventId = eventTypes[0].id;
-    bookingUrl = `https://cal.com/${username}/${eventSlug}`;
-  } else if (username) {
-    bookingUrl = `https://cal.com/${username}`;
-  }
-  const forcedSlug = username
-    ? username
-        .replace(/[^a-z0-9-]+/g, "-")
-        .replace(/-+/g, "-")
-        .replace(/^-|-$/g, "")
-        .slice(0, 48)
-    : null;
-
-  let reclaimed = false;
-  if (forcedSlug && isValidSlug(forcedSlug)) {
-    const others = await db
-      .prepare(
-        `SELECT token FROM users WHERE token != ? AND (lower(slug) = ? OR lower(cal_username) = ?)`,
-      )
-      .bind(userToken, forcedSlug, username || forcedSlug)
-      .all<{ token: string }>();
-    for (const o of others.results || []) {
-      await db
-        .prepare(
-          `UPDATE users SET slug = NULL, cal_username = NULL, cal_booking_url = NULL,
-             cal_event_slug = NULL, cal_default_event_type_id = NULL, updated_at = ?
-           WHERE token = ?`,
-        )
-        .bind(new Date().toISOString(), o.token)
-        .run();
-      reclaimed = true;
-    }
-  }
-
-  const now = new Date().toISOString();
-  await db
-    .prepare(
-      `UPDATE users SET
-        cal_user_id = ?, cal_username = ?, cal_booking_url = ?, cal_event_slug = ?,
-        cal_default_event_type_id = ?, slug = ?,
-        display_name = COALESCE(NULLIF(display_name, ''), ?), updated_at = ?
-       WHERE token = ?`,
-    )
-    .bind(
-      profile.userId,
-      username,
-      bookingUrl,
-      eventSlug,
-      defaultEventId,
-      forcedSlug && isValidSlug(forcedSlug) ? forcedSlug : null,
-      profile.name || "Notary",
-      now,
-      userToken,
-    )
-    .run();
-
-  return { username, eventTypes: eventTypes.length, reclaimed };
+  const providerIdRaw = d.id ?? root.id;
+  const providerId =
+    providerIdRaw === undefined || providerIdRaw === null
+      ? ""
+      : String(providerIdRaw).trim();
+  const username = normalizeCalUsername(d.username ?? root.username);
+  const name = typeof d.name === "string" ? d.name : null;
+  if (!providerId || !username) return null;
+  return { providerId, username, name };
 }
 
 async function ensureWebhook(
-  db: D1Database,
-  userToken: string,
+  cfg: ResolvedConfig,
   accessToken: string,
-  webhookUrl: string,
-  secret: string,
-): Promise<string | null> {
-  try {
-    const listed = (await calApiGet(accessToken, "/webhooks")) as {
-      data?: Array<{ id?: string | number; subscriberUrl?: string }>;
-    };
-    const hooks = Array.isArray(listed.data) ? listed.data : [];
-    const existing = hooks.find(
-      (h) =>
-        typeof h.subscriberUrl === "string" &&
-        h.subscriberUrl.replace(/\/$/, "") === webhookUrl.replace(/\/$/, ""),
+  webhookSecret: string,
+): Promise<string> {
+  const webhookUrl = `${cfg.fixedOrigin}${WEBHOOK_PATH}`;
+  const listed = (await calApiGet(accessToken, "/webhooks")) as {
+    data?: Array<{ id?: string | number; subscriberUrl?: string }>;
+  };
+  const hooks = Array.isArray(listed.data) ? listed.data : [];
+  const existing = hooks.find(
+    (h) =>
+      typeof h.subscriberUrl === "string" &&
+      h.subscriberUrl.replace(/\/$/, "") === webhookUrl.replace(/\/$/, ""),
+  );
+  if (existing?.id != null) return String(existing.id);
+
+  const created = (await calApiPost(accessToken, "/webhooks", {
+    subscriberUrl: webhookUrl,
+    secret: webhookSecret,
+    active: true,
+    triggers: WEBHOOK_TRIGGERS,
+  })) as { data?: { id?: string | number }; id?: string | number };
+  const idRaw = created.data?.id ?? created.id;
+  if (idRaw == null) {
+    throw new OAuthError(
+      "Cal webhook response missing id",
+      "webhook_failed",
+      502,
     );
-    if (existing?.id != null) {
-      const id = String(existing.id);
-      await db
-        .prepare(`UPDATE users SET cal_managed_webhook_id = ?, updated_at = ? WHERE token = ?`)
-        .bind(id, new Date().toISOString(), userToken)
-        .run();
-      return id;
-    }
-    const created = (await calApiPost(accessToken, "/webhooks", {
-      subscriberUrl: webhookUrl,
-      secret,
-      active: true,
-      triggers: [
-        "BOOKING_CREATED",
-        "BOOKING_CANCELLED",
-        "BOOKING_RESCHEDULED",
-        "BOOKING_REQUESTED",
-        "BOOKING_REJECTED",
-      ],
-    })) as { data?: { id?: string | number }; id?: string | number };
-    const idRaw = created.data?.id ?? created.id;
-    if (idRaw == null) return null;
-    const id = String(idRaw);
-    await db
-      .prepare(`UPDATE users SET cal_managed_webhook_id = ?, updated_at = ? WHERE token = ?`)
-      .bind(id, new Date().toISOString(), userToken)
-      .run();
-    return id;
+  }
+  return String(idRaw);
+}
+
+async function deleteProviderWebhook(
+  accessToken: string,
+  webhookId: string,
+): Promise<"deleted" | "failed"> {
+  try {
+    const res = await fetch(
+      `${CAL_API}/webhooks/${encodeURIComponent(webhookId)}`,
+      {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "cal-api-version": CAL_API_VERSION,
+        },
+      },
+    );
+    return res.ok || res.status === 404 ? "deleted" : "failed";
   } catch {
-    return null;
+    return "failed";
   }
 }
 
+async function getConnection(
+  env: OAuthEnv,
+  userId: string,
+): Promise<ConnectionRow | null> {
+  return (
+    (await env.CAL_DB.prepare(
+      `SELECT user_id, provider_id, username, vault, webhook_secret, webhook_id,
+              connected_at, expires_at, scope, refresh_lock
+       FROM nl_cal_connections WHERE user_id = ?`,
+    )
+      .bind(userId)
+      .first<ConnectionRow>()) || null
+  );
+}
+
+async function findOwnershipConflict(
+  env: OAuthEnv,
+  ownerId: string,
+  username: string,
+  providerId: string,
+  slug: string,
+): Promise<string | null> {
+  const conn = await env.CAL_DB.prepare(
+    `SELECT user_id FROM nl_cal_connections
+     WHERE user_id != ? AND (lower(username) = ? OR provider_id = ?) LIMIT 1`,
+  )
+    .bind(ownerId, username.toLowerCase(), providerId)
+    .first<{ user_id: string }>();
+  if (conn) return "username_taken";
+
+  const user = await env.CAL_DB.prepare(
+    `SELECT id FROM users
+     WHERE id != ? AND (lower(cal_username) = ? OR lower(slug) = ?) LIMIT 1`,
+  )
+    .bind(ownerId, username.toLowerCase(), slug)
+    .first<{ id: string }>();
+  if (user) return "username_taken";
+  return null;
+}
+
+async function writeConnection(
+  env: OAuthEnv,
+  ownerId: string,
+  vault: VaultData,
+  encryptedVault: string,
+): Promise<boolean> {
+  try {
+    await env.CAL_DB.prepare(
+      `INSERT INTO nl_cal_connections
+        (user_id, provider_id, username, vault, webhook_secret, webhook_id,
+         connected_at, expires_at, scope, refresh_lock)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+       ON CONFLICT(user_id) DO UPDATE SET
+         provider_id = excluded.provider_id,
+         username = excluded.username,
+         vault = excluded.vault,
+         webhook_secret = excluded.webhook_secret,
+         webhook_id = excluded.webhook_id,
+         connected_at = excluded.connected_at,
+         expires_at = excluded.expires_at,
+         scope = excluded.scope`,
+    )
+      .bind(
+        ownerId,
+        vault.providerId,
+        vault.username,
+        encryptedVault,
+        vault.webhookSecret,
+        vault.webhookId,
+        vault.connectedAt,
+        vault.expiresAt,
+        vault.scope,
+      )
+      .run();
+
+    await env.CAL_DB.prepare(
+      `UPDATE users SET slug = ?, cal_username = ?, cal_booking_url = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        vault.slug,
+        vault.username,
+        vault.calBookingUrl,
+        new Date().toISOString(),
+        ownerId,
+      )
+      .run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function clearOwnerConnection(
+  env: OAuthEnv,
+  ownerId: string,
+): Promise<void> {
+  await env.CAL_DB.prepare(
+    "DELETE FROM nl_cal_connections WHERE user_id = ?",
+  )
+    .bind(ownerId)
+    .run();
+}
+
+function stateReturnTarget(state: string): typeof RETURN_WEB | typeof RETURN_NATIVE {
+  const idx = state.lastIndexOf(".");
+  const suffix = idx >= 0 ? state.slice(idx + 1) : "";
+  return suffix === RETURN_NATIVE ? RETURN_NATIVE : RETURN_WEB;
+}
+
+async function consumeState(
+  env: OAuthEnv,
+  state: string,
+  fixedOrigin: string,
+): Promise<{ userId: string; returnTarget: string } | null> {
+  if (!state || state.length > 256) return null;
+  const now = Date.now();
+  const row = await env.CAL_DB.prepare(
+    "SELECT user_id, origin, expires_at FROM nl_cal_states WHERE state = ?",
+  )
+    .bind(state)
+    .first<{ user_id: string; origin: string; expires_at: number }>();
+  if (!row) return null;
+  const del = await env.CAL_DB.prepare(
+    "DELETE FROM nl_cal_states WHERE state = ? AND expires_at > ?",
+  )
+    .bind(state, now)
+    .run();
+  if (!del.meta.changes) return null;
+  if (row.origin !== fixedOrigin) return null;
+  if (!Number.isFinite(row.expires_at) || row.expires_at <= now) return null;
+  return { userId: row.user_id, returnTarget: stateReturnTarget(state) };
+}
+
+function settingsErrorRedirect(
+  cfg: ResolvedConfig,
+  returnTarget: string,
+  code: string,
+): Response {
+  const safeCode = code.replace(/[^a-z0-9_]/gi, "_").slice(0, 48) || "oauth_error";
+  if (returnTarget === RETURN_NATIVE) {
+    return redirect(
+      `${CAL_OAUTH_NATIVE_RETURN_URL}?error=${encodeURIComponent(safeCode)}`,
+    );
+  }
+  const loc = new URL(
+    `${cfg.fixedOrigin || "https://invalid.invalid"}/settings`,
+  );
+  loc.searchParams.set("cal", "oauth_error");
+  loc.searchParams.set("error", safeCode);
+  return redirect(loc.toString());
+}
+
+function settingsSuccessRedirect(
+  cfg: ResolvedConfig,
+  returnTarget: string,
+  username: string,
+): Response {
+  if (returnTarget === RETURN_NATIVE) {
+    // App must re-fetch authenticated status; never infer success from URL.
+    return redirect(`${CAL_OAUTH_NATIVE_RETURN_URL}?pending=1`);
+  }
+  const loc = new URL(`${cfg.fixedOrigin || "https://invalid.invalid"}/settings`);
+  loc.searchParams.set("cal", "connected");
+  if (username) loc.searchParams.set("username", username);
+  loc.searchParams.set("webhook", "auto");
+  return redirect(loc.toString());
+}
+
+async function getValidAccess(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  ownerId: string,
+  conn: ConnectionRow,
+): Promise<
+  | { ok: true; accessToken: string; vault: VaultData }
+  | { ok: false; status: number; code: string; error: string; revoked?: boolean }
+> {
+  if (!cfg.keyBytes || !cfg.fixedOrigin) {
+    return {
+      ok: false,
+      status: 503,
+      code: "oauth_not_configured",
+      error: "Cal OAuth is not configured",
+    };
+  }
+  const key = await importVaultKey(cfg.keyBytes);
+  const aad = vaultAad(ownerId, cfg.fixedOrigin);
+  const vault = await decryptVault(key, aad, conn.vault);
+  if (!vault) {
+    return {
+      ok: false,
+      status: 409,
+      code: "reconnect_required",
+      error: "Stored Cal connection cannot be decrypted for this account. Reconnect Cal.com.",
+    };
+  }
+  const now = Date.now();
+  const effectiveExpiry =
+    typeof conn.expires_at === "number" && Number.isFinite(conn.expires_at)
+      ? conn.expires_at
+      : vault.expiresAt;
+  if (effectiveExpiry > now + REFRESH_SKEW_MS) {
+    return { ok: true, accessToken: vault.accessToken, vault };
+  }
+  if (!vault.refreshToken) {
+    return {
+      ok: false,
+      status: 409,
+      code: "reconnect_required",
+      error: "Cal connection expired. Reconnect Cal.com.",
+    };
+  }
+
+  const lockVal = now;
+  const lock = await env.CAL_DB.prepare(
+    `UPDATE nl_cal_connections SET refresh_lock = ?
+     WHERE user_id = ? AND (refresh_lock = 0 OR refresh_lock < ?)`,
+  )
+    .bind(lockVal, ownerId, now - REFRESH_LOCK_STALE_MS)
+    .run();
+  if (!lock.meta.changes) {
+    return {
+      ok: false,
+      status: 409,
+      code: "refresh_in_progress",
+      error: "Cal token refresh already in progress. Retry shortly.",
+    };
+  }
+
+  try {
+    let tokens: TokenSet;
+    try {
+      tokens = await refreshTokens(cfg, vault.refreshToken);
+    } catch (err) {
+      if (isInvalidGrant(err)) {
+        await clearOwnerConnection(env, ownerId);
+        return {
+          ok: false,
+          status: 409,
+          code: "reconnect_required",
+          error: "Cal access was revoked. Reconnect Cal.com.",
+          revoked: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 502,
+        code: "refresh_failed",
+        error: "Cal token refresh failed. Retry shortly.",
+      };
+    }
+    const updated: VaultData = {
+      ...vault,
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token || vault.refreshToken,
+      expiresAt: Date.now() + tokens.expires_in * 1000,
+      scope: tokens.scope || vault.scope,
+    };
+    const encrypted = await encryptVault(key, aad, updated);
+    await env.CAL_DB.prepare(
+      `UPDATE nl_cal_connections SET vault = ?, expires_at = ?, scope = ?
+       WHERE user_id = ?`,
+    )
+      .bind(encrypted, updated.expiresAt, updated.scope, ownerId)
+      .run();
+    return { ok: true, accessToken: updated.accessToken, vault: updated };
+  } finally {
+    await env.CAL_DB.prepare(
+      `UPDATE nl_cal_connections SET refresh_lock = 0
+       WHERE user_id = ? AND refresh_lock = ?`,
+    )
+      .bind(ownerId, lockVal)
+      .run();
+  }
+}
+
+async function handleStatus(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  user: UserRow,
+): Promise<Response> {
+  const conn = await getConnection(env, user.id);
+  return json({
+    enabled: cfg.enabled,
+    oauthEnabled: cfg.enabled,
+    oauthConfigured: cfg.configured,
+    configured: cfg.configured,
+    provider: "cal.com",
+    connected: !!conn,
+    username: conn?.username || user.cal_username || null,
+    calUserId: conn?.provider_id || null,
+    calBookingUrl: user.cal_booking_url || null,
+    slug: user.slug || null,
+    displayName: user.display_name || user.name || null,
+    scope: conn?.scope || null,
+    connectedAt: conn?.connected_at || null,
+    expiresAt: conn?.expires_at ?? null,
+    managedWebhookId: conn?.webhook_id || null,
+    webhookProvisioned: !!conn?.webhook_id,
+    redirectUri: cfg.redirectUri,
+    legacyWebhookEnabled: env.CAL_LEGACY_WEBHOOK_ENABLED === "1",
+    returnChoices: [RETURN_WEB, RETURN_NATIVE],
+    configErrors: cfg.enabled ? cfg.errors : [],
+  });
+}
+
+async function handleStart(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  user: UserRow,
+  url: URL,
+): Promise<Response> {
+  if (!cfg.enabled) {
+    return errorJson(503, "oauth_disabled", "Cal OAuth is disabled");
+  }
+  if (!cfg.configured) {
+    return errorJson(
+      503,
+      "oauth_not_configured",
+      "Cal OAuth is not configured",
+      { missing: cfg.errors },
+    );
+  }
+  const requested = url.searchParams.get("return");
+  const returnTarget =
+    requested === null || requested === "" ? RETURN_WEB : requested;
+  if (returnTarget !== RETURN_WEB && returnTarget !== RETURN_NATIVE) {
+    return errorJson(400, "invalid_return", "Invalid return target");
+  }
+
+  const now = Date.now();
+  await env.CAL_DB.prepare("DELETE FROM nl_cal_states WHERE expires_at <= ?")
+    .bind(now)
+    .run();
+
+  const state = `${randomHex(24)}.${returnTarget}`;
+  await env.CAL_DB.prepare(
+    "INSERT INTO nl_cal_states (state, user_id, origin, expires_at) VALUES (?, ?, ?, ?)",
+  )
+    .bind(state, user.id, cfg.fixedOrigin, now + STATE_TTL_MS)
+    .run();
+
+  const authorize = new URL(CAL_AUTH_URL);
+  authorize.searchParams.set("client_id", cfg.clientId);
+  authorize.searchParams.set("redirect_uri", cfg.redirectUri || "");
+  authorize.searchParams.set("state", state);
+  authorize.searchParams.set("scope", CAL_SCOPES);
+
+  return json({
+    authorizeUrl: authorize.toString(),
+    redirectUri: cfg.redirectUri,
+    scopes: CAL_SCOPES,
+    returnTarget,
+  });
+}
+
+async function handleCallback(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  url: URL,
+): Promise<Response> {
+  if (!cfg.enabled) {
+    return errorJson(503, "oauth_disabled", "Cal OAuth is disabled");
+  }
+  if (!cfg.configured || !cfg.fixedOrigin || !cfg.keyBytes) {
+    return errorJson(
+      503,
+      "oauth_not_configured",
+      "Cal OAuth is not configured",
+    );
+  }
+
+  const state = url.searchParams.get("state") || "";
+  const providerError = url.searchParams.get("error");
+  const code = url.searchParams.get("code") || "";
+
+  if (!state) return settingsErrorRedirect(cfg, RETURN_WEB, "missing_state");
+  const consumed = await consumeState(env, state, cfg.fixedOrigin);
+  if (!consumed) {
+    return settingsErrorRedirect(cfg, RETURN_WEB, "invalid_state");
+  }
+  const returnTarget = consumed.returnTarget;
+
+  if (providerError) {
+    return settingsErrorRedirect(cfg, returnTarget, "provider_denied");
+  }
+  if (!code) {
+    return settingsErrorRedirect(cfg, returnTarget, "missing_code");
+  }
+
+  const user = await env.CAL_DB.prepare(
+    "SELECT id FROM users WHERE id = ?",
+  )
+    .bind(consumed.userId)
+    .first<{ id: string }>();
+  if (!user) {
+    return settingsErrorRedirect(cfg, returnTarget, "invalid_user");
+  }
+
+  let stage = "exchange_failed";
+  try {
+    const tokens = await exchangeCode(cfg, code);
+
+    stage = "profile_failed";
+    const me = await calApiGet(tokens.access_token, "/me");
+    const profile = extractProfile(me);
+    if (!profile) {
+      return settingsErrorRedirect(cfg, returnTarget, "profile_failed");
+    }
+    const slug = slugifyUsername(profile.username);
+    if (!isValidSlug(slug)) {
+      return settingsErrorRedirect(cfg, returnTarget, "profile_unusable");
+    }
+
+    const conflict = await findOwnershipConflict(
+      env,
+      user.id,
+      profile.username,
+      profile.providerId,
+      slug,
+    );
+    if (conflict) {
+      return settingsErrorRedirect(cfg, returnTarget, conflict);
+    }
+
+    const existing = await getConnection(env, user.id);
+    const webhookSecret =
+      existing?.webhook_secret && existing.webhook_secret.length >= 16
+        ? existing.webhook_secret
+        : randomHex(32);
+
+    stage = "webhook_failed";
+    let webhookId = existing?.webhook_id || "";
+    if (!webhookId) {
+      webhookId = await ensureWebhook(cfg, tokens.access_token, webhookSecret);
+    }
+
+    const connectedAt = existing?.connected_at || new Date().toISOString();
+    const vault: VaultData = {
+      v: 2,
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      expiresAt: Date.now() + tokens.expires_in * 1000,
+      scope: tokens.scope || CAL_SCOPES,
+      providerId: profile.providerId,
+      username: profile.username,
+      webhookId,
+      webhookSecret,
+      calBookingUrl: `https://cal.com/${profile.username}`,
+      slug,
+      connectedAt,
+    };
+    const key = await importVaultKey(cfg.keyBytes);
+    const encrypted = await encryptVault(
+      key,
+      vaultAad(user.id, cfg.fixedOrigin),
+      vault,
+    );
+
+    const saved = await writeConnection(env, user.id, vault, encrypted);
+    if (!saved) {
+      return settingsErrorRedirect(cfg, returnTarget, "username_taken");
+    }
+    return settingsSuccessRedirect(cfg, returnTarget, profile.username);
+  } catch {
+    return settingsErrorRedirect(cfg, returnTarget, stage);
+  }
+}
+
+async function handleSync(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  user: UserRow,
+): Promise<Response> {
+  if (!cfg.enabled) {
+    return errorJson(503, "oauth_disabled", "Cal OAuth is disabled");
+  }
+  if (!cfg.configured || !cfg.fixedOrigin || !cfg.keyBytes) {
+    return errorJson(
+      503,
+      "oauth_not_configured",
+      "Cal OAuth is not configured",
+    );
+  }
+  const conn = await getConnection(env, user.id);
+  if (!conn) {
+    return errorJson(409, "not_connected", "Cal is not connected");
+  }
+
+  const access = await getValidAccess(env, cfg, user.id, conn);
+  if (!access.ok) {
+    return errorJson(access.status, access.code, access.error);
+  }
+
+  let stage = "profile_failed";
+  try {
+    const me = await calApiGet(access.accessToken, "/me");
+    const profile = extractProfile(me);
+    if (!profile) return errorJson(502, "profile_failed", "Cal profile unavailable");
+    const slug = slugifyUsername(profile.username);
+    if (!isValidSlug(slug)) {
+      return errorJson(409, "reconnect_required", "Cal username cannot be used as a slug");
+    }
+    const conflict = await findOwnershipConflict(
+      env,
+      user.id,
+      profile.username,
+      profile.providerId,
+      slug,
+    );
+    if (conflict) {
+      return errorJson(409, "reconnect_required", "Cal username belongs to another account");
+    }
+
+    stage = "webhook_failed";
+    const webhookSecret =
+      access.vault.webhookSecret || conn.webhook_secret || randomHex(32);
+    let webhookId = conn.webhook_id || access.vault.webhookId || "";
+    if (!webhookId) {
+      webhookId = await ensureWebhook(cfg, access.accessToken, webhookSecret);
+    }
+
+    const vault: VaultData = {
+      ...access.vault,
+      providerId: profile.providerId,
+      username: profile.username,
+      webhookId,
+      webhookSecret,
+      calBookingUrl: `https://cal.com/${profile.username}`,
+      slug,
+      connectedAt: access.vault.connectedAt,
+    };
+    const key = await importVaultKey(cfg.keyBytes);
+    const encrypted = await encryptVault(
+      key,
+      vaultAad(user.id, cfg.fixedOrigin),
+      vault,
+    );
+    const saved = await writeConnection(env, user.id, vault, encrypted);
+    if (!saved) {
+      return errorJson(409, "reconnect_required", "Cal username belongs to another account");
+    }
+    return json({
+      ok: true,
+      username: profile.username,
+      calUserId: profile.providerId,
+      calBookingUrl: vault.calBookingUrl,
+      slug,
+      webhook: { id: webhookId, provisioned: true },
+    });
+  } catch (err) {
+    if (err instanceof OAuthError) {
+      return errorJson(
+        err.status >= 400 && err.status < 600 ? 502 : 502,
+        stage === "webhook_failed" ? "webhook_failed" : stage,
+        "Cal provider request failed",
+      );
+    }
+    return errorJson(502, stage, "Cal sync failed");
+  }
+}
+
+async function handleDisconnect(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  user: UserRow,
+): Promise<Response> {
+  const conn = await getConnection(env, user.id);
+  if (!conn) {
+    return json({
+      ok: true,
+      connected: false,
+      cleanup: { webhook: "not_connected" },
+      providerCleanup: { webhook: "not_connected" },
+    });
+  }
+
+  let cleanup: { webhook: "deleted" | "failed" | "none" } = {
+    webhook: conn.webhook_id ? "failed" : "none",
+  };
+  if (conn.webhook_id && cfg.keyBytes && cfg.fixedOrigin) {
+    try {
+      const key = await importVaultKey(cfg.keyBytes);
+      const vault = await decryptVault(
+        key,
+        vaultAad(user.id, cfg.fixedOrigin),
+        conn.vault,
+      );
+      if (vault) {
+        let accessToken = vault.accessToken;
+        if (vault.expiresAt <= Date.now() + REFRESH_SKEW_MS && vault.refreshToken && cfg.configured) {
+          try {
+            const refreshed = await refreshTokens(cfg, vault.refreshToken);
+            accessToken = refreshed.access_token;
+          } catch {
+            /* fall through with existing access token */
+          }
+        }
+        cleanup = {
+          webhook: await deleteProviderWebhook(accessToken, conn.webhook_id),
+        };
+      }
+    } catch {
+      cleanup = { webhook: "failed" };
+    }
+  }
+
+  await clearOwnerConnection(env, user.id);
+  return json({
+    ok: true,
+    connected: false,
+    cleanup,
+    providerCleanup: cleanup,
+  });
+}
+
+async function handleBindingGet(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  user: UserRow,
+): Promise<Response> {
+  if (!cfg.keyBytes || !cfg.fixedOrigin) {
+    return errorJson(
+      503,
+      "oauth_not_configured",
+      "Cal OAuth is not configured",
+    );
+  }
+  const conn = await getConnection(env, user.id);
+  if (!conn) return json({ binding: null });
+  return json({
+    binding: {
+      v: 2,
+      origin: cfg.fixedOrigin,
+      wrapped: conn.vault,
+    },
+  });
+}
+
+async function handleBindingPost(
+  env: OAuthEnv,
+  cfg: ResolvedConfig,
+  user: UserRow,
+  request: Request,
+): Promise<Response> {
+  if (!cfg.keyBytes || !cfg.fixedOrigin) {
+    return errorJson(
+      503,
+      "oauth_not_configured",
+      "Cal OAuth is not configured",
+    );
+  }
+  let body: { binding?: { v?: unknown; origin?: unknown; wrapped?: unknown } };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return errorJson(400, "invalid_request", "Invalid JSON");
+  }
+  const b = body?.binding;
+  const reconnect = () =>
+    errorJson(
+      409,
+      "reconnect_required",
+      "Cal backup binding is incompatible with this account or environment. Reconnect Cal.com; journal data was not changed.",
+    );
+
+  if (
+    !b ||
+    typeof b !== "object" ||
+    b.v !== 2 ||
+    typeof b.origin !== "string" ||
+    b.origin !== cfg.fixedOrigin ||
+    typeof b.wrapped !== "string" ||
+    !b.wrapped
+  ) {
+    return reconnect();
+  }
+
+  const key = await importVaultKey(cfg.keyBytes);
+  const vault = await decryptVault(
+    key,
+    vaultAad(user.id, cfg.fixedOrigin),
+    b.wrapped,
+  );
+  if (!vault) return reconnect();
+
+  const username = normalizeCalUsername(vault.username);
+  if (!username) return reconnect();
+  const slug = slugifyUsername(username);
+  if (!isValidSlug(slug) || slug !== vault.slug) {
+    if (!isValidSlug(slug)) return reconnect();
+  }
+  if (!vault.accessToken || !vault.providerId || !vault.webhookSecret) {
+    return reconnect();
+  }
+
+  const conflict = await findOwnershipConflict(
+    env,
+    user.id,
+    username,
+    vault.providerId,
+    slug,
+  );
+  if (conflict) return reconnect();
+
+  const normalized: VaultData = {
+    ...vault,
+    username,
+    slug,
+    calBookingUrl: vault.calBookingUrl.startsWith("https://cal.com/")
+      ? vault.calBookingUrl
+      : `https://cal.com/${username}`,
+  };
+  const encrypted = await encryptVault(
+    key,
+    vaultAad(user.id, cfg.fixedOrigin),
+    normalized,
+  );
+  const saved = await writeConnection(env, user.id, normalized, encrypted);
+  if (!saved) return reconnect();
+  return json({
+    ok: true,
+    connected: true,
+    restored: true,
+    username,
+    slug,
+  });
+}
+
+function methodNotAllowed(allow: string): Response {
+  return errorJson(405, "method_not_allowed", "Method not allowed", {}, { Allow: allow });
+}
+
 /**
- * Handle /api/cal/oauth/* routes. Returns null if not an OAuth path.
- * Fail-closed: every OAuth route returns 503 JSON unless CAL_OAUTH_ENABLED === "1".
+ * Handle /api/cal/oauth/* routes. Returns null for non-OAuth paths.
+ * Parent worker handles dispatch, no-store headers and legacy webhook fallback.
  */
 export async function handleCalOAuthRoutes(
   request: Request,
   url: URL,
-  cfg: OAuthCfg,
+  env: OAuthEnv,
 ): Promise<Response | null> {
   const path = url.pathname;
-  if (!path.startsWith("/api/cal/oauth/")) return null;
+  const isOAuthPath = path === "/api/cal/oauth" || path.startsWith("/api/cal/oauth/");
+  if (!isOAuthPath) return null;
 
-  const headers = corsHeaders();
-
+  if (!env || !env.CAL_DB) {
+    return errorJson(503, "storage_not_configured", "Storage not configured");
+  }
   if (request.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers });
+    return new Response(null, { status: 204 });
   }
 
-  if (cfg.CAL_OAUTH_ENABLED !== "1") {
-    return json({ error: "Cal OAuth is disabled on this host" }, 503, { "Cache-Control": "no-store" });
-  }
-
-  const db = cfg.CAL_DB;
-  if (!db) return json({ error: "Storage not configured" }, 503);
-  const env = getOAuthEnv(cfg);
-
-  // GET /api/cal/oauth/status
-  if (path === "/api/cal/oauth/status" && request.method === "GET") {
-    const token = getNotaryToken(request, url);
-    const user = await validateToken(db, token);
-    if (!user) return json({ error: "Unauthorized" }, 401);
-    const row = await db
-      .prepare(
-        `SELECT cal_oauth_access_token_enc, cal_oauth_expires_at, cal_oauth_scope,
-                cal_oauth_connected_at, cal_username, cal_booking_url, cal_user_id,
-                cal_managed_webhook_id, slug, display_name
-         FROM users WHERE token = ?`,
-      )
-      .bind(token)
-      .first<Record<string, string | null>>();
-    return json({
-      oauthConfigured: env.configured || !!(env.clientId && env.clientSecret),
-      connected: !!row?.cal_oauth_access_token_enc,
-      username: row?.cal_username || null,
-      calUserId: row?.cal_user_id || null,
-      calBookingUrl: row?.cal_booking_url || null,
-      slug: row?.slug || null,
-      displayName: row?.display_name || null,
-      scope: row?.cal_oauth_scope || null,
-      connectedAt: row?.cal_oauth_connected_at || null,
-      expiresAt: row?.cal_oauth_expires_at || null,
-      managedWebhookId: row?.cal_managed_webhook_id || null,
-      redirectUri: env.redirectUri,
-    });
-  }
-
-  // GET /api/cal/oauth/binding — ciphertext + profile for journal backup
-  if (path === "/api/cal/oauth/binding" && request.method === "GET") {
-    const token = getNotaryToken(request, url);
-    const user = await validateToken(db, token);
-    if (!user) return json({ error: "Unauthorized" }, 401);
-    const row = await db
-      .prepare(
-        `SELECT cal_oauth_access_token_enc, cal_oauth_refresh_token_enc, cal_oauth_expires_at,
-                cal_oauth_scope, cal_oauth_connected_at, cal_username, cal_booking_url, cal_user_id,
-                cal_event_slug, cal_default_event_type_id, cal_managed_webhook_id, slug, display_name
-         FROM users WHERE token = ?`,
-      )
-      .bind(token)
-      .first<Record<string, string | number | null>>();
-    if (!row?.cal_oauth_access_token_enc) return json({ binding: null });
-    return json({
-      binding: {
-        v: 1,
-        accessTokenEnc: row.cal_oauth_access_token_enc,
-        refreshTokenEnc: row.cal_oauth_refresh_token_enc ?? null,
-        expiresAt: row.cal_oauth_expires_at ?? null,
-        scope: row.cal_oauth_scope ?? null,
-        connectedAt: row.cal_oauth_connected_at ?? null,
-        calUsername: row.cal_username ?? null,
-        calBookingUrl: row.cal_booking_url ?? null,
-        calUserId: row.cal_user_id ?? null,
-        calEventSlug: row.cal_event_slug ?? null,
-        calDefaultEventTypeId: row.cal_default_event_type_id ?? null,
-        managedWebhookId: row.cal_managed_webhook_id ?? null,
-        slug: row.slug ?? null,
-        displayName: row.display_name ?? null,
-      },
-    });
-  }
-
-  // POST /api/cal/oauth/binding — restore ciphertext onto current account
-  if (path === "/api/cal/oauth/binding" && request.method === "POST") {
-    const token = getNotaryToken(request, url);
-    const user = await validateToken(db, token);
-    if (!user) return json({ error: "Unauthorized" }, 401);
-    const body = (await request.json().catch(() => null)) as {
-      binding?: Record<string, unknown>;
-    } | null;
-    const b = body?.binding;
-    if (!b || typeof b !== "object" || !b.accessTokenEnc) {
-      return json({ error: "No OAuth binding in payload" }, 400);
+  const cfg = resolveConfig(env);
+  if (!cfg.fixedOrigin) {
+    // No fixed origin yet: only status (authenticated) and typed config errors.
+    if (path === "/api/cal/oauth/status") {
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      const user = await authenticate(env, request);
+      if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+      return handleStatus(env, cfg, user);
     }
-    try {
-      await decryptToken(String(b.accessTokenEnc), env);
-      if (b.refreshTokenEnc) await decryptToken(String(b.refreshTokenEnc), env);
-    } catch {
-      return json(
-        {
-          error:
-            "OAuth binding cannot be decrypted on this host (different encryption key or corrupt backup). Connect Cal.com again.",
-        },
-        400,
+    if (path === "/api/cal/oauth/start" || path === "/api/cal/oauth/callback") {
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      return errorJson(
+        503,
+        "oauth_not_configured",
+        "Cal OAuth is not configured",
+        { missing: cfg.errors },
       );
     }
-    const username = b.calUsername ? String(b.calUsername).toLowerCase().trim() : null;
-    const forcedSlug = b.slug
-      ? String(b.slug).toLowerCase().trim()
-      : username
-        ? username
-            .replace(/[^a-z0-9-]+/g, "-")
-            .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "")
-            .slice(0, 48)
-        : null;
-    if (forcedSlug && isValidSlug(forcedSlug)) {
-      const others = await db
-        .prepare(
-          `SELECT token FROM users WHERE token != ? AND (lower(slug) = ? OR lower(cal_username) = ?)`,
-        )
-        .bind(token, forcedSlug, username || forcedSlug)
-        .all<{ token: string }>();
-      for (const o of others.results || []) {
-        await db
-          .prepare(
-            `UPDATE users SET slug = NULL, cal_username = NULL, cal_booking_url = NULL,
-               cal_event_slug = NULL, cal_default_event_type_id = NULL, updated_at = ?
-             WHERE token = ?`,
-          )
-          .bind(new Date().toISOString(), o.token)
-          .run();
-      }
+    if (
+      path === "/api/cal/oauth/sync" ||
+      path === "/api/cal/oauth/disconnect" ||
+      path === "/api/cal/oauth/binding"
+    ) {
+      const user = await authenticate(env, request);
+      if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+      return errorJson(
+        503,
+        "oauth_not_configured",
+        "Cal OAuth is not configured",
+        { missing: cfg.errors },
+      );
     }
-    const now = new Date().toISOString();
-    await db
-      .prepare(
-        `UPDATE users SET
-          cal_oauth_access_token_enc = ?, cal_oauth_refresh_token_enc = ?, cal_oauth_expires_at = ?,
-          cal_oauth_scope = ?, cal_oauth_connected_at = ?, cal_username = ?, cal_booking_url = ?,
-          cal_user_id = ?, cal_event_slug = ?, cal_default_event_type_id = ?,
-          cal_managed_webhook_id = ?, slug = ?,
-          display_name = COALESCE(NULLIF(display_name, ''), ?), updated_at = ?
-         WHERE token = ?`,
-      )
-      .bind(
-        String(b.accessTokenEnc),
-        b.refreshTokenEnc ? String(b.refreshTokenEnc) : null,
-        (b.expiresAt as string) || null,
-        (b.scope as string) || null,
-        (b.connectedAt as string) || now,
-        username,
-        (b.calBookingUrl as string) || (username ? `https://cal.com/${username}` : null),
-        (b.calUserId as string) || null,
-        (b.calEventSlug as string) || null,
-        (b.calDefaultEventTypeId as number) ?? null,
-        (b.managedWebhookId as string) || null,
-        forcedSlug && isValidSlug(forcedSlug) ? forcedSlug : null,
-        (b.displayName as string) || "Notary",
-        now,
-        token,
-      )
-      .run();
-    return json({ ok: true, connected: true, username, slug: forcedSlug });
+    return errorJson(404, "not_found", "Not found");
   }
 
-  // GET /api/cal/oauth/start
-  if (path === "/api/cal/oauth/start" && request.method === "GET") {
-    if (!env.clientId || !env.clientSecret) {
-      return json({ error: "OAuth is not configured on this host" }, 503);
-    }
-    const token = getNotaryToken(request, url);
-    const user = await validateToken(db, token);
-    if (!user) return json({ error: "Unauthorized" }, 401);
-    const state = await createSignedState(token, env);
-    const expiresAt = Date.now() + STATE_TTL_MS;
-    try {
-      await db
-        .prepare(
-          `INSERT OR REPLACE INTO nl_cal_states (state, user_id, origin, expires_at)
-           VALUES (?, ?, ?, ?)`,
-        )
-        .bind(state.slice(0, 200), token, "start", expiresAt)
-        .run();
-      await db
-        .prepare(`DELETE FROM nl_cal_states WHERE expires_at < ?`)
-        .bind(Date.now() - 1000)
-        .run();
-    } catch {
-      /* signed state still works without DB mirror */
-    }
-    const authorizeUrl = new URL(CAL_AUTH_URL);
-    authorizeUrl.searchParams.set("client_id", env.clientId);
-    authorizeUrl.searchParams.set("redirect_uri", env.redirectUri);
-    authorizeUrl.searchParams.set("state", state);
-    authorizeUrl.searchParams.set("scope", env.scopes);
-    return json({ authorizeUrl: authorizeUrl.toString(), state, redirectUri: env.redirectUri, scopes: env.scopes });
+  if (!requestOriginAllowed(request, url, cfg)) {
+    return errorJson(403, "invalid_origin", "Request origin not allowed");
   }
 
-  // GET /api/cal/oauth/callback
-  if (path === "/api/cal/oauth/callback" && request.method === "GET") {
-    const err = url.searchParams.get("error");
-    if (err) {
-      return settingsRedirect(request, url, {
-        cal: "oauth_error",
-        error: err,
-      });
-    }
-    const code = url.searchParams.get("code") || "";
-    const state = url.searchParams.get("state") || "";
-    if (!code || !state) {
-      return settingsRedirect(request, url, { cal: "oauth_error", error: "missing_code_or_state" });
-    }
-    const signed = await verifySignedState(state, env);
-    if (!signed || signed.exp < Date.now()) {
-      return settingsRedirect(request, url, {
-        cal: "oauth_error",
-        error: "invalid_state",
-        error_description: "Login session expired or already used. Tap Connect Cal.com again.",
-      });
-    }
-    const userToken = signed.t;
+  const method = request.method;
 
-    // One-use: mark state consumed; a second hit with the same state is a replay.
-    let replay = false;
-    try {
-      const existing = await db
-        .prepare(`SELECT state FROM nl_cal_states WHERE state = ?`)
-        .bind(state.slice(0, 200))
-        .first<{ state: string }>();
-      if (existing) {
-        replay = true;
-      } else {
-        await db
-          .prepare(
-            `INSERT INTO nl_cal_states (state, user_id, origin, expires_at) VALUES (?, ?, ?, ?)`,
-          )
-          .bind(state.slice(0, 200), userToken, "callback", Date.now() + STATE_TTL_MS)
-          .run();
-      }
-    } catch {
-      /* replay tracking best-effort; signed state still validated */
-    }
-
-    if (replay) {
-      const row = await db
-        .prepare(`SELECT cal_oauth_access_token_enc, cal_username FROM users WHERE token = ?`)
-        .bind(userToken)
-        .first<{ cal_oauth_access_token_enc: string | null; cal_username: string | null }>();
-      if (row?.cal_oauth_access_token_enc) {
-        return settingsRedirect(request, url, {
-          cal: "connected",
-          ...(row.cal_username ? { username: row.cal_username } : {}),
-        });
-      }
-    }
-
-    if (!(await validateToken(db, userToken))) {
-      return settingsRedirect(request, url, {
-        cal: "oauth_error",
-        error: "invalid_user",
-        error_description: "Account token no longer valid. Open Settings and try again.",
-      });
-    }
-
-    try {
-      const tokens = await exchangeCode(env, code);
-      await storeTokens(db, userToken, env, tokens);
-      let profile = { username: null as string | null, eventTypes: 0, reclaimed: false };
-      try {
-        profile = await applyProfileAndBookingUrl(db, userToken, tokens.access_token);
-      } catch {
-        /* tokens kept */
-      }
-      let webhookId: string | null = null;
-      const secret = (cfg.CAL_WEBHOOK_SECRET || "").trim();
-      if (secret) {
-        webhookId = await ensureWebhook(
-          db,
-          userToken,
-          tokens.access_token,
-          `${requestOrigin(request, url)}/api/cal/webhook`,
-          secret,
-        );
-      }
-      return settingsRedirect(request, url, {
-        cal: "connected",
-        ...(profile.username ? { username: profile.username } : {}),
-        ...(webhookId ? { webhook: "auto" } : { webhook: "pending" }),
-      });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "oauth_failed";
-      const row = await db
-        .prepare(`SELECT cal_oauth_access_token_enc, cal_username FROM users WHERE token = ?`)
-        .bind(userToken)
-        .first<{ cal_oauth_access_token_enc: string | null; cal_username: string | null }>();
-      if (row?.cal_oauth_access_token_enc && /invalid_grant|already|used/i.test(msg)) {
-        return settingsRedirect(request, url, {
-          cal: "connected",
-          ...(row.cal_username ? { username: row.cal_username } : {}),
-        });
-      }
-      return settingsRedirect(request, url, {
-        cal: "oauth_error",
-        error: "exchange_failed",
-        error_description: msg.slice(0, 200),
-      });
-    }
+  if (path === "/api/cal/oauth/status") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    const user = await authenticate(env, request);
+    if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+    return handleStatus(env, cfg, user);
   }
 
-  // POST /api/cal/oauth/disconnect
-  if (path === "/api/cal/oauth/disconnect" && request.method === "POST") {
-    const token = getNotaryToken(request, url);
-    const user = await validateToken(db, token);
-    if (!user) return json({ error: "Unauthorized" }, 401);
-    try {
-      const access = await getValidAccessToken(db, token, env);
-      const row = await db
-        .prepare(`SELECT cal_managed_webhook_id FROM users WHERE token = ?`)
-        .bind(token)
-        .first<{ cal_managed_webhook_id: string | null }>();
-      if (access && row?.cal_managed_webhook_id) {
-        await fetch(`${CAL_API}/webhooks/${row.cal_managed_webhook_id}`, {
-          method: "DELETE",
-          headers: {
-            Authorization: `Bearer ${access}`,
-            "cal-api-version": CAL_API_VERSION,
-          },
-        }).catch(() => null);
-      }
-    } catch {
-      /* ignore */
-    }
-    await db
-      .prepare(
-        `UPDATE users SET
-          cal_oauth_access_token_enc = NULL, cal_oauth_refresh_token_enc = NULL,
-          cal_oauth_expires_at = NULL, cal_oauth_scope = NULL, cal_oauth_connected_at = NULL,
-          cal_managed_webhook_id = NULL, updated_at = ?
-         WHERE token = ?`,
-      )
-      .bind(new Date().toISOString(), token)
-      .run();
-    return json({ ok: true, connected: false });
+  if (path === "/api/cal/oauth/start") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    const user = await authenticate(env, request);
+    if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+    return handleStart(env, cfg, user, url);
   }
 
-  // POST /api/cal/oauth/sync
-  if (path === "/api/cal/oauth/sync" && request.method === "POST") {
-    const token = getNotaryToken(request, url);
-    const user = await validateToken(db, token);
-    if (!user) return json({ error: "Unauthorized" }, 401);
-    const access = await getValidAccessToken(db, token, env);
-    if (!access) {
-      return json({ error: "Not connected or token expired — reconnect Cal" }, 401);
-    }
-    try {
-      const profile = await applyProfileAndBookingUrl(db, token, access);
-      return json({ ok: true, ...profile });
-    } catch (e) {
-      return json({ error: e instanceof Error ? e.message : "Sync failed" }, 400);
-    }
+  if (path === "/api/cal/oauth/callback") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleCallback(env, cfg, url);
   }
 
-  return json({ error: "Not found" }, 404);
+  if (path === "/api/cal/oauth/sync") {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const user = await authenticate(env, request);
+    if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+    return handleSync(env, cfg, user);
+  }
+
+  if (path === "/api/cal/oauth/disconnect") {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const user = await authenticate(env, request);
+    if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+    return handleDisconnect(env, cfg, user);
+  }
+
+  if (path === "/api/cal/oauth/binding") {
+    if (method === "GET") {
+      const user = await authenticate(env, request);
+      if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+      return handleBindingGet(env, cfg, user);
+    }
+    if (method === "POST") {
+      const user = await authenticate(env, request);
+      if (!user) return errorJson(401, "unauthorized", "Unauthorized");
+      return handleBindingPost(env, cfg, user, request);
+    }
+    return methodNotAllowed("GET, POST");
+  }
+
+  return errorJson(404, "not_found", "Not found");
 }
