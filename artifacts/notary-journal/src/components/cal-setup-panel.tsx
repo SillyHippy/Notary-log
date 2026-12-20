@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   Copy,
   ExternalLink,
@@ -41,11 +43,106 @@ function StepIcon({ state }: { state: StepState }) {
   return <Circle className="h-5 w-5 text-muted-foreground/40 shrink-0" />;
 }
 
-type CalSetupPanelProps = {
-  onTokenChange?: (token: string) => void;
+export const CAL_SETUP_SECTION_ID = 'cal-setup';
+export const CAL_SETUP_COLLAPSE_MIGRATION_KEY = 'notary-cal-setup-collapse-v1';
+const COLLAPSED_SECTIONS_LS_KEY = 'notary-settings-collapsed';
+
+function readCollapsedSections(): string[] {
+  try {
+    const saved = localStorage.getItem(COLLAPSED_SECTIONS_LS_KEY);
+    return saved ? (JSON.parse(saved) as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * One-time migration (localStorage key: notary-cal-setup-collapse-v1):
+ * on a Cal host, seed the Cal scheduling card into the collapsed set on
+ * first visit so it defaults collapsed like the other settings cards.
+ * Safe to call on every load — only acts once, and only when calHost.
+ */
+export function seedCalSetupDefaultCollapsed(calHost: boolean): string[] {
+  try {
+    if (!calHost) return readCollapsedSections();
+    if (localStorage.getItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY)) return readCollapsedSections();
+    localStorage.setItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY, '1');
+    const ids = readCollapsedSections();
+    if (!ids.includes(CAL_SETUP_SECTION_ID)) ids.push(CAL_SETUP_SECTION_ID);
+    localStorage.setItem(COLLAPSED_SECTIONS_LS_KEY, JSON.stringify(ids));
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+/** Pure toggle helper: add/remove `id` in the collapsed-ids list. */
+export function applySectionToggle(ids: string[], id: string): string[] {
+  return ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id];
+}
+
+export type CalSetupCardShellProps = {
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  children?: ReactNode;
 };
 
-export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
+/**
+ * Card shell matching the collapsible cards in settings.tsx (title +
+ * chevron button header row, body hidden when collapsed). When both
+ * collapse props are absent, renders exactly like the original panel card.
+ */
+export function CalSetupCardShell({ collapsed, onToggleCollapse, children }: CalSetupCardShellProps) {
+  const collapsible = typeof collapsed === 'boolean' && typeof onToggleCollapse === 'function';
+  const isCollapsed = collapsible && collapsed;
+  return (
+    <Card className="border-primary/30">
+      <CardHeader>
+        <div
+          className={collapsible ? 'flex items-center justify-between w-full cursor-pointer' : undefined}
+          onClick={collapsible ? onToggleCollapse : undefined}
+          data-testid={collapsible ? 'cal-setup-card-header' : undefined}
+        >
+          <CardTitle className="flex items-center gap-2">
+            <Calendar className="w-5 h-5 text-primary" />
+            Cal scheduling setup
+          </CardTitle>
+          {collapsible && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-8 w-8 p-0"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleCollapse?.();
+              }}
+              data-testid="button-cal-setup-collapse"
+            >
+              {collapsed ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
+            </Button>
+          )}
+        </div>
+        {!isCollapsed && (
+          <CardDescription>
+            Your account token is created automatically on this device. Each notary gets their own
+            token — bookings only show for the Cal username you link below.
+          </CardDescription>
+        )}
+      </CardHeader>
+      {!isCollapsed && (
+        <CardContent className="space-y-6 min-w-0">{children}</CardContent>
+      )}
+    </Card>
+  );
+}
+
+type CalSetupPanelProps = {
+  onTokenChange?: (token: string) => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+};
+
+export function CalSetupPanel({ onTokenChange, collapsed, onToggleCollapse }: CalSetupPanelProps) {
   const { toast } = useToast();
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -392,18 +489,7 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
   }
 
   return (
-    <Card className="border-primary/30">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Calendar className="w-5 h-5 text-primary" />
-          Cal scheduling setup
-        </CardTitle>
-        <CardDescription>
-          Your account token is created automatically on this device. Each notary gets their own
-          token — bookings only show for the Cal username you link below.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-6 min-w-0">
+    <CalSetupCardShell collapsed={collapsed} onToggleCollapse={onToggleCollapse}>
         <section className="space-y-3">
           <div className="flex items-start gap-3">
             <StepIcon state={steps.s1} />
@@ -696,7 +782,6 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
             comes from Cal — if your event requires confirmation, it shows as pending in Cal first.
           </AlertDescription>
         </Alert>
-      </CardContent>
-    </Card>
+    </CalSetupCardShell>
   );
 }
