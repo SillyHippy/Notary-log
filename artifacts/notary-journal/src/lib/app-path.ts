@@ -6,7 +6,7 @@ import {
 
 /** App base path from Vite (e.g. "" or "/notary"). */
 export function appBasePath(): string {
-  const base = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL;
+  const base = import.meta.env.BASE_URL as string | undefined;
   return (base ?? '').replace(/\/$/, '') || '';
 }
 
