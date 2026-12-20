@@ -370,7 +370,9 @@ export async function handleCalRoutes(
   if (path === "/api/cal/platform" && request.method === "GET") {
     const origin = requestOrigin(request, url);
     const webhookPath = "/api/cal/webhook";
-    const platformSecret = getPlatformWebhookSecret(env);
+    const reqToken = getNotaryToken(request, url);
+    const reqUser = reqToken ? await validateToken(env, reqToken) : null;
+    const platformSecret = reqUser ? getPlatformWebhookSecret(env) : null;
     return json(
       {
         webhookPath,

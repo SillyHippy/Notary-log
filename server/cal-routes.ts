@@ -468,11 +468,13 @@ export async function handleCalRoutes(
     }
   }
 
-  // GET /api/cal/platform — shared webhook URL + secret (no auth)
+  // GET /api/cal/platform — webhook URL public; secret requires a valid notary token
   if (path === "/api/cal/platform" && request.method === "GET") {
     const origin = requestOrigin(request, url);
     const webhookPath = "/api/cal/webhook";
-    const platformSecret = await getPlatformWebhookSecret();
+    const reqToken = getNotaryToken(request, url);
+    const reqUser = reqToken ? validateToken(db, reqToken) : null;
+    const platformSecret = reqUser ? await getPlatformWebhookSecret() : null;
     return json(
       {
         webhookPath,

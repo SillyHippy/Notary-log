@@ -1,4 +1,11 @@
+import { handleCalOAuthRoutes } from './cal-oauth';
 export interface Env {
+  CAL_LEGACY_WEBHOOK_ENABLED?: string;
+  CAL_OAUTH_ENABLED?: string;
+  CAL_OAUTH_REDIRECT_URI?: string;
+  CAL_OAUTH_CLIENT_ID?: string;
+  CAL_OAUTH_CLIENT_SECRET?: string;
+  CAL_TOKEN_ENCRYPTION_KEY?: string;
   ASSETS: Fetcher;
   INTAKE_KV?: KVNamespace;
   CAL_DB?: D1Database;
@@ -11,7 +18,7 @@ import {
   handleCalRoutes,
   handleCalHealth,
   handleCalBootstrap,
-  handleCalVerifyReset,
+
   type CalEnv,
 } from "./cal-handlers";
 
@@ -201,62 +208,71 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     });
 
     if (!brevoRes.ok) {
-      const errText = await brevoRes.text();
-      console.error("Brevo API error:", errText);
-      return jsonResponse(502, { error: "Failed to deliver email", detail: errText.slice(0, 500) });
+      console.error("Feedback service status", brevoRes.status);
+      return jsonResponse(502, { error: "Failed to deliver email" });
     }
 
     return jsonResponse(200, { success: true, message: "Feedback delivered successfully" });
   } catch (err) {
-    console.error("Feedback dispatch error:", err);
+    console.error("Feedback dispatch failed");
     return jsonResponse(500, { error: "Internal server error" });
   }
 }
 
-function calEnv(env: Env): CalEnv | null {
-  if (!env.CAL_DB) return null;
-  return {
-    CAL_DB: env.CAL_DB,
-    CAL_WEBHOOK_SECRET: env.CAL_WEBHOOK_SECRET,
-    CAL_ENABLED: env.CAL_ENABLED,
-  };
+const methods: [RegExp,string][] = [
+  [/^\/api\/(health|bootstrap|me|cal\/platform|bookings|book\/[^/]+)$/, 'GET'],
+  [/^\/api\/(feedback|notary\/register|cal\/webhook(?:\/[^/]+)?|bookings\/[^/]+\/(?:dismiss|journal-linked))$/, 'POST'],
+  [/^\/api\/me\/cal$/, 'GET, PATCH'],
+  [/^\/api\/bookings\/[^/]+$/, 'GET, DELETE'],
+  [/^\/api\/cal\/oauth\/(?:start|status|callback)$/, 'GET'],
+  [/^\/api\/cal\/oauth\/(?:disconnect|sync)$/, 'POST'],
+  [/^\/api\/cal\/oauth\/binding$/, 'GET, POST'],
+];
+const miss = () => Response.json({error:'Not found'},{status:404});
+async function dispatch(request:Request, url:URL, env:Env, db:D1Database) {
+  const path = url.pathname;
+  const allow = methods.find(([pattern])=>pattern.test(path))?.[1];
+  if (!allow) return miss();
+  if (request.method === 'OPTIONS') return new Response(null,{status:204,headers:{Allow:allow}});
+  if (!allow.split(', ').includes(request.method)) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allow}});
+  const cal:CalEnv = {CAL_DB:db,CAL_ENABLED:env.CAL_ENABLED,CAL_WEBHOOK_SECRET:env.CAL_WEBHOOK_SECRET,
+    CAL_LEGACY_WEBHOOK_ENABLED:env.CAL_LEGACY_WEBHOOK_ENABLED};
+  if (path === '/api/health') return handleCalHealth(cal);
+  if (path === '/api/bootstrap') return handleCalBootstrap(cal);
+  if (path === '/api/feedback') return handleFeedback(request,env);
+  if (path.startsWith('/api/cal/oauth/')) {
+    const cfg = {CAL_DB:db, CAL_OAUTH_ENABLED:env.CAL_OAUTH_ENABLED, CAL_WEBHOOK_SECRET:env.CAL_WEBHOOK_SECRET,
+      CAL_OAUTH_CLIENT_ID:env.CAL_OAUTH_CLIENT_ID, CAL_OAUTH_CLIENT_SECRET:env.CAL_OAUTH_CLIENT_SECRET,
+      CAL_OAUTH_REDIRECT_URI:env.CAL_OAUTH_REDIRECT_URI, CAL_TOKEN_ENCRYPTION_KEY:env.CAL_TOKEN_ENCRYPTION_KEY};
+    return await handleCalOAuthRoutes(request,url,cfg) ?? miss();
+  }
+  return await handleCalRoutes(request,url,cal) ?? miss();
 }
-
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const cal = calEnv(env);
-
-    if (path === "/api/health" && cal) {
-      return handleCalHealth(cal);
+  async fetch(request:Request,env:Env):Promise<Response> {
+    const url=new URL(request.url), path=url.pathname;
+    if (env.CAL_DB || env.CAL_ENABLED==='1') {
+      if (path.startsWith('/.well-known/')) return miss();
+      if (path==='/api' || path.startsWith('/api/')) {
+        let r:Response;
+        try {
+          r = env.CAL_DB ? await dispatch(request,url,env,env.CAL_DB) : Response.json({error:'Scheduling unavailable'},{status:503});
+        } catch {
+          r = Response.json({error:'Scheduling unavailable'},{status:503});
+        }
+        const out = new Response(r.body,r);
+        out.headers.set('Cache-Control','private, no-store');
+        out.headers.set('Referrer-Policy','no-referrer');
+        out.headers.set('X-Content-Type-Options','nosniff');
+        out.headers.delete('Access-Control-Allow-Origin');
+        return out;
+      }
+    } else {
+      // Separate journal-only distribution, no change to its intake surface.
+      if(path==='/api/feedback') return handleFeedback(request,env);
+      if(path==='/api/intake-webhook') return handleIntakeWebhook(request,env);
+      if(path==='/api/intake') return handleIntake(request,env);
     }
-
-    if (path === "/api/bootstrap" && cal) {
-      return handleCalBootstrap(cal);
-    }
-
-    if (path === "/api/feedback") {
-      return handleFeedback(request, env);
-    }
-
-    if (path === "/api/cal/verify-reset" && cal && request.method === "POST") {
-      return handleCalVerifyReset(cal);
-    }
-
-    if (cal) {
-      const calResponse = await handleCalRoutes(request, url, cal);
-      if (calResponse) return calResponse;
-    }
-
-    if (path === "/api/intake-webhook") {
-      return handleIntakeWebhook(request, env);
-    }
-
-    if (path === "/api/intake") {
-      return handleIntake(request, env);
-    }
-
     return env.ASSETS.fetch(request);
   },
 };
