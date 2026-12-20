@@ -125,14 +125,27 @@ function call(
   return { request, url: new URL(request.url) };
 }
 
+// Browser-like session: carry the OAuth nonce cookie set by /start to /callback.
+let sessionNonceCookie = "";
+
 async function route(
   env: OAuthEnv,
   path: string,
   opts: { method?: string; token?: string; headers?: Record<string, string>; body?: string; base?: string } = {},
 ) {
-  const { request, url } = call(path, opts);
+  const target = new URL(`${opts.base || ORIGIN}${path}`);
+  const headers = { ...(opts.headers || {}) };
+  if (target.pathname === "/api/cal/oauth/callback" && !headers.Cookie && sessionNonceCookie) {
+    headers.Cookie = sessionNonceCookie;
+  }
+  const { request, url } = call(path, { ...opts, headers });
   const res = await handleCalOAuthRoutes(request, url, env);
   if (!res) throw new Error(`route returned null for ${path}`);
+  if (url.pathname === "/api/cal/oauth/start") {
+    const setCookie = res.headers.get("set-cookie") || "";
+    const m = /(?:^|[,\s])nl_oauth_nonce=([^;]+)/.exec(setCookie);
+    if (m) sessionNonceCookie = `nl_oauth_nonce=${m[1]}`;
+  }
   return res;
 }
 
@@ -151,6 +164,7 @@ function callbackLocation(res: Response): URL {
 }
 
 beforeEach(() => {
+  sessionNonceCookie = "";
   installFetch(defaultCalHandler);
 });
 

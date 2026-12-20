@@ -33,6 +33,9 @@ const REFRESH_SKEW_MS = 60 * 1000;
 const REFRESH_LOCK_STALE_MS = 60 * 1000;
 const RETURN_WEB = "web";
 const RETURN_NATIVE = "native";
+const NONCE_COOKIE = "nl_oauth_nonce";
+const NONCE_COOKIE_PATH = "/api/cal/oauth";
+const PKCE_METHOD = "S256";
 export const CAL_OAUTH_NATIVE_RETURN_URL = "notarylog://oauth/return";
 
 const RESERVED_SLUGS = new Set([
@@ -188,6 +191,85 @@ function base64UrlToBytes(input: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", enc.encode(input));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function pkceChallenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", enc.encode(verifier));
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get("Cookie") || "";
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim();
+  }
+  return null;
+}
+
+function clearNonceCookie(): string {
+  return `${NONCE_COOKIE}=; Path=${NONCE_COOKIE_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+}
+
+let stateSchemaReady: Promise<void> | null = null;
+
+// Additive lazy migration for pre-existing D1 tables (fresh tables already have
+// the columns via d1-cal-recovery.sql). Duplicate-column errors are ignored.
+async function ensureStateSchema(env: OAuthEnv): Promise<void> {
+  if (!stateSchemaReady) {
+    stateSchemaReady = (async () => {
+      for (const ddl of [
+        "ALTER TABLE nl_cal_states ADD COLUMN nonce_hash TEXT",
+        "ALTER TABLE nl_cal_states ADD COLUMN code_challenge TEXT",
+      ]) {
+        try {
+          await env.CAL_DB.prepare(ddl).run();
+        } catch {
+          /* column already exists */
+        }
+      }
+    })();
+  }
+  await stateSchemaReady;
+}
+
+type BrowserBinding = {
+  ok: boolean;
+  codeVerifier: string | null;
+};
+
+async function verifyBrowserBinding(
+  cookieValue: string | null,
+  expectedNonceHash: string | null,
+  expectedChallenge: string | null,
+): Promise<BrowserBinding> {
+  const fail = { ok: false, codeVerifier: null } as const;
+  if (!cookieValue) return fail;
+  const dot = cookieValue.indexOf(".");
+  if (dot <= 0) return fail;
+  const nonce = cookieValue.slice(0, dot);
+  const verifier = cookieValue.slice(dot + 1);
+  if (!/^[0-9a-f]{64}$/.test(nonce)) return fail;
+  if (!/^[A-Za-z0-9_-]{43,128}$/.test(verifier)) return fail;
+  if (!expectedNonceHash || !expectedChallenge) return fail;
+  const nonceHash = await sha256Hex(nonce);
+  if (!safeEqual(nonceHash, expectedNonceHash)) return fail;
+  const challenge = await pkceChallenge(verifier);
+  if (!safeEqual(challenge, expectedChallenge)) return fail;
+  return { ok: true, codeVerifier: verifier };
 }
 
 function resolveConfig(env: OAuthEnv): ResolvedConfig {
@@ -462,18 +544,17 @@ async function postToken(
 async function exchangeCode(
   cfg: ResolvedConfig,
   code: string,
+  codeVerifier: string | null,
 ): Promise<TokenSet> {
-  return postToken(
-    cfg,
-    {
-      client_id: cfg.clientId,
-      client_secret: cfg.clientSecret,
-      grant_type: "authorization_code",
-      code,
-      redirect_uri: cfg.redirectUri,
-    },
-    "exchange_failed",
-  );
+  const payload: Record<string, unknown> = {
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: cfg.redirectUri,
+  };
+  if (codeVerifier) payload.code_verifier = codeVerifier;
+  return postToken(cfg, payload, "exchange_failed");
 }
 
 async function refreshTokens(
@@ -748,14 +829,25 @@ async function consumeState(
   env: OAuthEnv,
   state: string,
   fixedOrigin: string,
-): Promise<{ userId: string; returnTarget: string } | null> {
+): Promise<{
+  userId: string;
+  returnTarget: string;
+  nonceHash: string | null;
+  codeChallenge: string | null;
+} | null> {
   if (!state || state.length > 256) return null;
   const now = Date.now();
   const row = await env.CAL_DB.prepare(
-    "SELECT user_id, origin, expires_at FROM nl_cal_states WHERE state = ?",
+    "SELECT user_id, origin, expires_at, nonce_hash, code_challenge FROM nl_cal_states WHERE state = ?",
   )
     .bind(state)
-    .first<{ user_id: string; origin: string; expires_at: number }>();
+    .first<{
+      user_id: string;
+      origin: string;
+      expires_at: number;
+      nonce_hash: string | null;
+      code_challenge: string | null;
+    }>();
   if (!row) return null;
   const del = await env.CAL_DB.prepare(
     "DELETE FROM nl_cal_states WHERE state = ? AND expires_at > ?",
@@ -765,7 +857,12 @@ async function consumeState(
   if (!del.meta.changes) return null;
   if (row.origin !== fixedOrigin) return null;
   if (!Number.isFinite(row.expires_at) || row.expires_at <= now) return null;
-  return { userId: row.user_id, returnTarget: stateReturnTarget(state) };
+  return {
+    userId: row.user_id,
+    returnTarget: stateReturnTarget(state),
+    nonceHash: row.nonce_hash ?? null,
+    codeChallenge: row.code_challenge ?? null,
+  };
 }
 
 function settingsErrorRedirect(
@@ -966,15 +1063,23 @@ async function handleStart(
   }
 
   const now = Date.now();
+  await ensureStateSchema(env);
   await env.CAL_DB.prepare("DELETE FROM nl_cal_states WHERE expires_at <= ?")
     .bind(now)
     .run();
 
+  // Browser binding: high-entropy nonce + PKCE verifier live only in the
+  // HttpOnly cookie; the state row stores SHA-256(nonce) and S256(verifier).
+  const nonce = randomHex(32);
+  const nonceHash = await sha256Hex(nonce);
+  const codeVerifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const codeChallenge = await pkceChallenge(codeVerifier);
+
   const state = `${randomHex(24)}.${returnTarget}`;
   await env.CAL_DB.prepare(
-    "INSERT INTO nl_cal_states (state, user_id, origin, expires_at) VALUES (?, ?, ?, ?)",
+    "INSERT INTO nl_cal_states (state, user_id, origin, expires_at, nonce_hash, code_challenge) VALUES (?, ?, ?, ?, ?, ?)",
   )
-    .bind(state, user.id, cfg.fixedOrigin, now + STATE_TTL_MS)
+    .bind(state, user.id, cfg.fixedOrigin, now + STATE_TTL_MS, nonceHash, codeChallenge)
     .run();
 
   const authorize = new URL(CAL_AUTH_URL);
@@ -982,18 +1087,29 @@ async function handleStart(
   authorize.searchParams.set("redirect_uri", cfg.redirectUri || "");
   authorize.searchParams.set("state", state);
   authorize.searchParams.set("scope", CAL_SCOPES);
+  authorize.searchParams.set("code_challenge", codeChallenge);
+  authorize.searchParams.set("code_challenge_method", PKCE_METHOD);
 
-  return json({
-    authorizeUrl: authorize.toString(),
-    redirectUri: cfg.redirectUri,
-    scopes: CAL_SCOPES,
-    returnTarget,
-  });
+  const cookie = `${NONCE_COOKIE}=${nonce}.${codeVerifier}; Path=${NONCE_COOKIE_PATH}; Max-Age=${Math.floor(
+    STATE_TTL_MS / 1000,
+  )}; HttpOnly; Secure; SameSite=Lax`;
+
+  return json(
+    {
+      authorizeUrl: authorize.toString(),
+      redirectUri: cfg.redirectUri,
+      scopes: CAL_SCOPES,
+      returnTarget,
+    },
+    200,
+    { "Set-Cookie": cookie },
+  );
 }
 
 async function handleCallback(
   env: OAuthEnv,
   cfg: ResolvedConfig,
+  request: Request,
   url: URL,
 ): Promise<Response> {
   if (!cfg.enabled) {
@@ -1018,6 +1134,19 @@ async function handleCallback(
   }
   const returnTarget = consumed.returnTarget;
 
+  // Fail closed: the callback must come from the same browser that started the
+  // flow (nonce cookie hash) and carry the PKCE verifier for the stored challenge.
+  // The state row is already consumed above, so a rejected callback cannot be replayed.
+  const binding = await verifyBrowserBinding(
+    readCookie(request, NONCE_COOKIE),
+    consumed.nonceHash,
+    consumed.codeChallenge,
+  );
+  if (!binding.ok || !binding.codeVerifier) {
+    return errorJson(400, "invalid_nonce", "OAuth browser binding check failed");
+  }
+  const codeVerifier = binding.codeVerifier;
+
   if (providerError) {
     return settingsErrorRedirect(cfg, returnTarget, "provider_denied");
   }
@@ -1036,7 +1165,7 @@ async function handleCallback(
 
   let stage = "exchange_failed";
   try {
-    const tokens = await exchangeCode(cfg, code);
+    const tokens = await exchangeCode(cfg, code, codeVerifier);
 
     stage = "profile_failed";
     const me = await calApiGet(tokens.access_token, "/me");
@@ -1454,7 +1583,9 @@ export async function handleCalOAuthRoutes(
 
   if (path === "/api/cal/oauth/callback") {
     if (method !== "GET") return methodNotAllowed("GET");
-    return handleCallback(env, cfg, url);
+    const res = await handleCallback(env, cfg, request, url);
+    res.headers.append("Set-Cookie", clearNonceCookie());
+    return res;
   }
 
   if (path === "/api/cal/oauth/sync") {
