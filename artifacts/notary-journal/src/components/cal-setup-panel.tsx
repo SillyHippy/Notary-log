@@ -18,16 +18,17 @@ import { useToast } from '@/hooks/use-toast';
 import { appOriginPath } from '@/lib/app-path';
 import { parseCalBookingUrl } from '@/lib/cal-link';
 import {
+  calConnectAvailability,
   ensureNotaryAccount,
-  fetchCalPlatformConfig,
   getCalMe,
   getCalOAuthStatus,
+  isTrustedCalAuthorizeUrl,
   patchCalMe,
+  resolveCalCallbackOutcome,
   resolveWorkingNotaryToken,
   startCalOAuth,
   disconnectCalOAuth,
   verifyNotaryToken,
-  type CalPlatformConfig,
   type CalOAuthStatus,
 } from '@/lib/cal-api';
 import { getSettings, saveSettings } from '@/lib/db';
@@ -55,8 +56,8 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
   const [calInput, setCalInput] = useState('');
   const [calUsername, setCalUsername] = useState('');
   const [bookSlug, setBookSlug] = useState('');
-  const [platform, setPlatform] = useState<CalPlatformConfig | null>(null);
   const [oauth, setOauth] = useState<CalOAuthStatus | null>(null);
+  const [oauthStatusError, setOauthStatusError] = useState<string | null>(null);
   const [oauthBusy, setOauthBusy] = useState(false);
 
   const copyText = useCallback(
@@ -84,16 +85,26 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
   );
 
   const loadCalConfig = useCallback(async (authToken: string) => {
-    const cal = await getCalMe(authToken);
-    setCalUsername(cal.calUsername || cal.slug || '');
-    setBookSlug(cal.slug || '');
-    setCalInput(cal.calBookingUrl || cal.calUsername || '');
-    setDisplayName(cal.displayName || '');
+    // Existing account and journal stay usable even if the Cal profile or
+    // OAuth status is unavailable (errors, HTML, unconfigured server).
+    try {
+      const cal = await getCalMe(authToken);
+      setCalUsername(cal.calUsername || cal.slug || '');
+      setBookSlug(cal.slug || '');
+      setCalInput(cal.calBookingUrl || cal.calUsername || '');
+      setDisplayName(cal.displayName || '');
+    } catch {
+      /* keep manual username/link setup available */
+    }
     try {
       const st = await getCalOAuthStatus(authToken);
       setOauth(st);
-    } catch {
+      setOauthStatusError(null);
+    } catch (err) {
       setOauth(null);
+      setOauthStatusError(
+        err instanceof Error ? err.message : 'Could not load Cal connection status',
+      );
     }
   }, []);
 
@@ -110,11 +121,8 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
         throw new Error('Could not create a working account token');
       }
       await applyToken(working, true);
-      try {
-        await loadCalConfig(working);
-      } catch {
-        /* cal not linked yet */
-      }
+      // loadCalConfig never throws — profile/status failures surface in state.
+      await loadCalConfig(working);
       return working;
     } finally {
       setCreating(false);
@@ -129,67 +137,71 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
 
     void (async () => {
       try {
-        const platformConfig = await Promise.race([
-          fetchCalPlatformConfig(),
-          new Promise<never>((_, rej) =>
-            window.setTimeout(() => rej(new Error('platform config timeout')), 5000),
-          ),
-        ]);
-        if (cancelled) return;
-        setPlatform(platformConfig);
-        await Promise.race([
+        const workingToken = await Promise.race([
           bootstrapAccount(),
           new Promise<never>((_, rej) =>
             window.setTimeout(() => rej(new Error('account bootstrap timeout')), 8000),
           ),
         ]);
-        // Surface OAuth callback result from Cal redirect
-        const params = new URLSearchParams(window.location.search);
-        const calFlag = params.get('cal');
-        if (calFlag === 'connected' && !cancelled) {
-          // Refresh config after OAuth redirect so username/book link appear
+        if (cancelled) return;
+
+        const hasCallbackParams = new URLSearchParams(window.location.search).has('cal');
+        if (hasCallbackParams) {
+          // Never assume success from the query string — confirm with server status.
+          let freshStatus: CalOAuthStatus | null = null;
           try {
-            if (token) await loadCalConfig(token);
-            else {
-              const t = await resolveWorkingNotaryToken();
-              await applyToken(t, true);
-              await loadCalConfig(t);
+            freshStatus = await getCalOAuthStatus(workingToken);
+            if (!cancelled) {
+              setOauth(freshStatus);
+              setOauthStatusError(null);
             }
-          } catch {
-            /* ignore */
+          } catch (err) {
+            if (!cancelled) {
+              setOauth(null);
+              setOauthStatusError(
+                err instanceof Error ? err.message : 'Could not load Cal connection status',
+              );
+            }
           }
-          toast({
-            title: 'Cal connected',
-            description: params.get('username')
-              ? `Linked as ${params.get('username')} — webhook auto-setup when available.`
-              : 'OAuth connected. Profile and webhook syncing.',
-          });
-          // clean query params
-          const u = new URL(window.location.href);
-          u.searchParams.delete('cal');
-          u.searchParams.delete('username');
-          u.searchParams.delete('webhook');
-          window.history.replaceState({}, '', u.pathname + u.search);
-        } else if (calFlag === 'oauth_error' && !cancelled) {
-          toast({
-            title: 'Cal OAuth failed',
-            description:
-              params.get('error_description') ||
-              params.get('error') ||
-              'Authorization failed',
-            variant: 'destructive',
-          });
-          const u = new URL(window.location.href);
-          ['cal', 'error', 'error_description', 'username'].forEach((k) =>
-            u.searchParams.delete(k),
-          );
-          window.history.replaceState({}, '', u.pathname + u.search);
-        } else if (!cancelled) {
-          toast({
-            title: 'Account ready',
-            description: 'Your personal token is shown below. Link your Cal username next.',
-          });
+          if (cancelled) return;
+
+          const resolved = resolveCalCallbackOutcome(window.location.search, freshStatus);
+          if (resolved.outcome === 'connected') {
+            await loadCalConfig(workingToken);
+            if (cancelled) return;
+            toast({
+              title: 'Cal connected',
+              description: resolved.username
+                ? `Linked as ${resolved.username} — webhook auto-setup when available.`
+                : 'OAuth connected. Profile and webhook syncing.',
+            });
+          } else if (resolved.outcome === 'not_connected') {
+            toast({
+              title: 'Cal not connected',
+              description: resolved.message || 'Cal connection could not be confirmed.',
+              variant: 'destructive',
+            });
+          } else if (resolved.outcome === 'error') {
+            toast({
+              title: 'Cal OAuth failed',
+              description: resolved.message || 'Authorization failed',
+              variant: 'destructive',
+            });
+          }
+          if (resolved.outcome !== 'none') {
+            const u = new URL(window.location.href);
+            ['cal', 'username', 'webhook', 'error', 'error_description'].forEach((k) =>
+              u.searchParams.delete(k),
+            );
+            window.history.replaceState({}, '', u.pathname + u.search);
+          }
+          return;
         }
+
+        toast({
+          title: 'Account ready',
+          description: 'Your personal token is shown below. Link your Cal username next.',
+        });
       } catch (err) {
         if (!cancelled) {
           toast({
@@ -207,7 +219,7 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
       cancelled = true;
       window.clearTimeout(safety);
     };
-  }, [bootstrapAccount, toast]);
+  }, [bootstrapAccount, loadCalConfig, toast]);
 
   const handleConnectCal = async () => {
     setOauthBusy(true);
@@ -219,6 +231,9 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
       });
       await applyToken(authToken, true);
       const { authorizeUrl } = await startCalOAuth(authToken);
+      if (!isTrustedCalAuthorizeUrl(authorizeUrl)) {
+        throw new Error('Untrusted Cal authorize URL — refusing to redirect.');
+      }
       window.location.href = authorizeUrl;
     } catch (err) {
       toast({
@@ -237,7 +252,15 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
     setOauthBusy(true);
     try {
       await disconnectCalOAuth(token);
-      const st = await getCalOAuthStatus(token);
+      let st: CalOAuthStatus | null = null;
+      try {
+        st = await getCalOAuthStatus(token);
+        setOauthStatusError(null);
+      } catch (err) {
+        setOauthStatusError(
+          err instanceof Error ? err.message : 'Could not load Cal connection status',
+        );
+      }
       setOauth(st);
       toast({ title: 'Disconnected', description: 'Cal OAuth tokens removed.' });
     } catch (err) {
@@ -256,8 +279,11 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
       ? appOriginPath(`/book/${calUsername.trim().toLowerCase()}`)
       : '';
 
-  const webhookUrl = platform?.webhookUrl || appOriginPath('/api/cal/webhook');
-  const webhookSecret = platform?.webhookSecret || '';
+  const webhookUrl = appOriginPath('/api/cal/webhook');
+  const connectAvailability = useMemo(
+    () => calConnectAvailability(oauth, oauthStatusError),
+    [oauth, oauthStatusError],
+  );
 
   const hasToken = accountReady && !!token.trim();
   const oauthConnected = !!oauth?.connected;
@@ -432,91 +458,100 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
               <p className="text-sm text-muted-foreground">
                 {oauthConnected
                   ? 'Your Cal account is linked. Username, book page, and webhook are handled automatically.'
-                  : 'One tap — we pull your username, build your book page, and register the webhook.'}
+                  : 'One tap — we pull your username, build your book page, and register the webhook. Manual username/link setup below still works if connect is unavailable.'}
               </p>
 
-              {oauth?.oauthConfigured !== false && (
-                <div className="rounded-lg border border-primary/25 bg-primary/5 p-3 space-y-2">
-                  {oauthConnected ? (
-                    <>
-                      <p className="text-sm font-medium text-emerald-700 dark:text-emerald-300">
-                        Cal.com connected
-                        {(oauth?.username || calUsername) ? (
-                          <>
-                            {' '}
-                            as{' '}
-                            <span className="font-mono">
-                              {oauth?.username || calUsername}
-                            </span>
-                          </>
-                        ) : null}
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        {webhookAuto
-                          ? 'Webhook auto-registered. Bookings will land in the Bookings tab.'
-                          : 'Access granted. Webhook will auto-register on reconnect if missing — you do not need to paste anything in Cal.'}
-                      </p>
-                      {displayName ? (
-                        <p className="text-xs text-muted-foreground">
-                          Display name: <span className="font-medium">{displayName}</span>
-                        </p>
+              <div className="rounded-lg border border-primary/25 bg-primary/5 p-3 space-y-2">
+                {oauthConnected ? (
+                  <>
+                    <p className="text-sm font-medium text-emerald-700 dark:text-emerald-300">
+                      Cal.com connected
+                      {(oauth?.username || calUsername) ? (
+                        <>
+                          {' '}
+                          as{' '}
+                          <span className="font-mono">
+                            {oauth?.username || calUsername}
+                          </span>
+                        </>
                       ) : null}
-                      <div className="flex flex-wrap gap-2">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={oauthBusy || !hasToken}
-                          onClick={() => void handleConnectCal()}
-                        >
-                          {oauthBusy ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <ExternalLink className="w-3 h-3" />
-                          )}
-                          Reconnect
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={oauthBusy || !hasToken}
-                          onClick={() => void handleDisconnectCal()}
-                        >
-                          Disconnect
-                        </Button>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <p className="text-sm">
-                        Approve access on Cal.com — profile, event types, and webhook setup are
-                        automatic. No manual paste required.
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {webhookAuto
+                        ? 'Webhook auto-registered. Bookings will land in the Bookings tab.'
+                        : 'Access granted. Webhook will auto-register on reconnect if missing — you do not need to paste anything in Cal.'}
+                    </p>
+                    {displayName ? (
+                      <p className="text-xs text-muted-foreground">
+                        Display name: <span className="font-medium">{displayName}</span>
                       </p>
+                    ) : null}
+                    <div className="flex flex-wrap gap-2">
                       <Button
                         type="button"
-                        className="gap-2"
-                        disabled={oauthBusy || !hasToken || creating}
+                        size="sm"
+                        variant="outline"
+                        disabled={oauthBusy || !hasToken}
                         onClick={() => void handleConnectCal()}
-                        data-testid="button-connect-cal"
                       >
                         {oauthBusy ? (
                           <Loader2 className="w-4 h-4 animate-spin" />
                         ) : (
-                          <ExternalLink className="w-4 h-4" />
+                          <ExternalLink className="w-3 h-3" />
                         )}
-                        Connect Cal.com
+                        Reconnect
                       </Button>
-                    </>
-                  )}
-                </div>
-              )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={oauthBusy || !hasToken}
+                        onClick={() => void handleDisconnectCal()}
+                      >
+                        Disconnect
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {connectAvailability.available ? (
+                      <p className="text-sm">
+                        Approve access on Cal.com — profile, event types, and webhook setup are
+                        automatic. No manual paste required.
+                      </p>
+                    ) : (
+                      <Alert>
+                        <AlertDescription className="text-xs">
+                          {connectAvailability.reason ||
+                            'Cal connect is unavailable right now. Use the manual Cal username/link setup below.'}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    <Button
+                      type="button"
+                      className="gap-2"
+                      disabled={
+                        oauthBusy || !hasToken || creating || !connectAvailability.available
+                      }
+                      onClick={() => void handleConnectCal()}
+                      data-testid="button-connect-cal"
+                    >
+                      {oauthBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <ExternalLink className="w-4 h-4" />
+                      )}
+                      Connect Cal.com
+                    </Button>
+                  </>
+                )}
+              </div>
 
-              {/* Manual paste path only when NOT on OAuth */}
+              {/* Manual paste fallback — works even when Cal OAuth is unavailable */}
               {!oauthConnected && (
                 <details className="rounded-lg border bg-muted/20 p-3">
                   <summary className="cursor-pointer text-sm font-medium">
-                    Advanced: paste Cal username manually
+                    Advanced: paste Cal username or link manually
                   </summary>
                   <div className="mt-3 space-y-3">
                     <div>
@@ -584,8 +619,9 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
               ) : (
                 <>
                   <p className="text-sm text-muted-foreground">
-                    Only needed if you skipped OAuth. In Cal → Settings → Developer → Webhooks →
-                    New. Paste both values below.
+                    Only needed if you skipped Cal connect. In Cal → Settings → Developer → Webhooks
+                    → New, paste the Subscriber URL below. Webhook secrets are managed on the server
+                    and are never shown or copied here.
                   </p>
                   <div className="rounded-lg border bg-muted/40 p-3 space-y-3">
                     <div>
@@ -601,25 +637,6 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
                         <Copy className="w-3 h-3" /> Copy URL
                       </Button>
                     </div>
-                    {webhookSecret ? (
-                      <div>
-                        <p className="text-xs text-muted-foreground mb-1">Secret</p>
-                        <p className="text-sm font-mono break-all">{webhookSecret}</p>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="gap-1 mt-2"
-                          onClick={() => void copyText('Webhook secret', webhookSecret)}
-                        >
-                          <Copy className="w-3 h-3" /> Copy secret
-                        </Button>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">
-                        Webhook secret not configured on server.
-                      </p>
-                    )}
                     <p className="text-xs text-muted-foreground">
                       Enable <strong>Booking created</strong> (and cancelled/rescheduled if you
                       want).

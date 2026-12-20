@@ -29,6 +29,87 @@ function authHeaders(token: string): HeadersInit {
   };
 }
 
+/** Only the exact Cal.com OAuth authorize endpoint is allowed as a redirect target. */
+const TRUSTED_CAL_AUTHORIZE_HOST = 'app.cal.com';
+const TRUSTED_CAL_AUTHORIZE_PATH = '/auth/oauth2/authorize';
+
+export function isTrustedCalAuthorizeUrl(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:') return false;
+  if (u.username || u.password) return false;
+  if (u.hostname !== TRUSTED_CAL_AUTHORIZE_HOST) return false;
+  // URL normalizes explicit :443 to ""; any other port is rejected.
+  if (u.port !== '') return false;
+  if (u.pathname !== TRUSTED_CAL_AUTHORIZE_PATH) return false;
+  return true;
+}
+
+/**
+ * Read a JSON body from the Cal API without assuming success. HTML pages
+ * (proxy/login/error pages) and non-JSON bodies become clear errors so the UI
+ * can show availability instead of pretending a call worked.
+ */
+async function parseCalJsonResponse<T>(
+  res: Response,
+  label: string,
+): Promise<{ data: T | null; errorMessage: string }> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  let text = '';
+  try {
+    text = await res.text();
+  } catch {
+    text = '';
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return {
+      data: null,
+      errorMessage: res.ok
+        ? `${label}: unexpected empty response from Cal service`
+        : `${label} failed (${res.status})`,
+    };
+  }
+  if (contentType.includes('text/html') || trimmed.startsWith('<')) {
+    return {
+      data: null,
+      errorMessage: `${label}: Cal service returned an HTML page instead of JSON (unexpected response)`,
+    };
+  }
+  try {
+    return {
+      data: JSON.parse(trimmed) as T,
+      errorMessage: `${label} failed (${res.status})`,
+    };
+  } catch {
+    return {
+      data: null,
+      errorMessage: `${label}: unexpected non-JSON response from Cal service`,
+    };
+  }
+}
+
+/** Defensive strip: even if the old API returns secrets, they never reach UI state. */
+function stripCalSecrets<T extends object>(data: T): T {
+  const out: Record<string, unknown> = { ...(data as Record<string, unknown>) };
+  for (const key of [
+    'webhookSecret',
+    'platformWebhookSecret',
+    'calWebhookSecret',
+    'webhook_secret',
+  ]) {
+    delete out[key];
+  }
+  return out as T;
+}
+
 export type CalMeConfig = {
   slug: string | null;
   calBookingUrl: string | null;
@@ -147,23 +228,35 @@ export async function resolveWorkingNotaryToken(body?: {
 
 export type CalPlatformConfig = {
   webhookUrl: string;
-  webhookSecret: string | null;
   webhookPath: string;
 };
 
-/** Shared Cal webhook URL + secret (same for all notaries on this host). */
+/** Shared Cal webhook URL (same for all notaries on this host). Never returns secrets. */
 export async function fetchCalPlatformConfig(): Promise<CalPlatformConfig> {
   const res = await fetch(apiPath('/api/cal/platform'));
-  if (!res.ok) throw new Error('Failed to load Cal webhook config');
-  return res.json() as Promise<CalPlatformConfig>;
+  const { data, errorMessage } = await parseCalJsonResponse<
+    Partial<CalPlatformConfig> & Record<string, unknown>
+  >(res, 'Cal webhook config');
+  if (!res.ok) throw new Error((data as { error?: string } | null)?.error || errorMessage);
+  if (!data) throw new Error(errorMessage);
+  const clean = stripCalSecrets(data);
+  return {
+    webhookUrl: typeof clean.webhookUrl === 'string' ? clean.webhookUrl : '',
+    webhookPath:
+      typeof clean.webhookPath === 'string' ? clean.webhookPath : '/api/cal/webhook',
+  };
 }
 
 export async function getCalMe(authToken?: string): Promise<CalMeConfig> {
   const token = await resolveNotaryToken(authToken);
   const res = await fetch(apiPath('/api/me/cal'), { headers: authHeaders(token) });
   if (res.status === 401) throw new Error('Unauthorized: invalid account token');
-  if (!res.ok) throw new Error('Failed to load Cal settings');
-  return res.json() as Promise<CalMeConfig>;
+  const { data, errorMessage } = await parseCalJsonResponse<
+    CalMeConfig & { error?: string }
+  >(res, 'Cal settings');
+  if (!res.ok) throw new Error(data?.error || errorMessage);
+  if (!data) return Promise.reject(new Error(errorMessage));
+  return stripCalSecrets(data) as CalMeConfig;
 }
 
 export async function patchCalMe(
@@ -181,11 +274,14 @@ export async function patchCalMe(
     headers: authHeaders(token),
     body: JSON.stringify(body),
   });
-  const data = await res.json().catch(() => ({}));
+  const { data, errorMessage } = await parseCalJsonResponse<
+    CalMeConfig & { ok: boolean; error?: string }
+  >(res, 'Cal save');
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Save failed (${res.status})`);
+    throw new Error(data?.error || errorMessage);
   }
-  return data as CalMeConfig & { ok: boolean };
+  if (!data) throw new Error(errorMessage);
+  return stripCalSecrets(data) as CalMeConfig & { ok: boolean };
 }
 
 export async function listBookings(opts?: {
@@ -310,8 +406,12 @@ export async function getCalOAuthStatus(authToken?: string): Promise<CalOAuthSta
     headers: authHeaders(token),
   });
   if (res.status === 401) throw new Error('Unauthorized: invalid account token');
-  if (!res.ok) throw new Error('Failed to load OAuth status');
-  return res.json() as Promise<CalOAuthStatus>;
+  const { data, errorMessage } = await parseCalJsonResponse<
+    CalOAuthStatus & { error?: string }
+  >(res, 'Cal OAuth status');
+  if (!res.ok) throw new Error(data?.error || errorMessage);
+  if (!data) throw new Error(errorMessage);
+  return data;
 }
 
 export async function startCalOAuth(authToken?: string): Promise<{ authorizeUrl: string }> {
@@ -319,11 +419,20 @@ export async function startCalOAuth(authToken?: string): Promise<{ authorizeUrl:
   const res = await fetch(apiPath('/api/cal/oauth/start'), {
     headers: authHeaders(token),
   });
-  const data = await res.json().catch(() => ({}));
+  const { data, errorMessage } = await parseCalJsonResponse<
+    { authorizeUrl?: string; error?: string }
+  >(res, 'Cal OAuth start');
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `OAuth start failed (${res.status})`);
+    throw new Error(data?.error || errorMessage);
   }
-  return data as { authorizeUrl: string };
+  if (!data) throw new Error(errorMessage);
+  const authorizeUrl = typeof data.authorizeUrl === 'string' ? data.authorizeUrl.trim() : '';
+  if (!isTrustedCalAuthorizeUrl(authorizeUrl)) {
+    throw new Error(
+      'Cal OAuth server returned an untrusted or missing authorize URL — refusing to redirect.',
+    );
+  }
+  return { authorizeUrl };
 }
 
 export async function disconnectCalOAuth(authToken?: string): Promise<void> {
@@ -336,4 +445,70 @@ export async function disconnectCalOAuth(authToken?: string): Promise<void> {
     const data = await res.json().catch(() => ({}));
     throw new Error((data as { error?: string }).error || 'Disconnect failed');
   }
+}
+
+/** Whether the Connect button can be offered, with a clear reason when it cannot. */
+export function calConnectAvailability(
+  status: CalOAuthStatus | null,
+  statusError?: string | null,
+): { available: boolean; reason: string | null } {
+  const err = statusError?.trim();
+  if (err) {
+    return { available: false, reason: err };
+  }
+  if (!status) {
+    return {
+      available: false,
+      reason:
+        'Cal connection status is unavailable right now. Manual Cal username/link setup still works below.',
+    };
+  }
+  if (status.oauthConfigured !== true) {
+    return {
+      available: false,
+      reason:
+        'Cal connect is not available on this server right now (OAuth is not configured). Use the manual Cal username/link setup below.',
+    };
+  }
+  return { available: true, reason: null };
+}
+
+export type CalCallbackOutcome = {
+  outcome: 'connected' | 'not_connected' | 'error' | 'none';
+  message?: string;
+  username?: string | null;
+};
+
+/**
+ * Resolve the OAuth redirect query string WITHOUT trusting it. A "connected"
+ * flag only counts when the server status confirms an active connection.
+ */
+export function resolveCalCallbackOutcome(
+  search: string,
+  status: CalOAuthStatus | null,
+): CalCallbackOutcome {
+  const raw = search.startsWith('?') ? search.slice(1) : search;
+  const params = new URLSearchParams(raw);
+  const calFlag = params.get('cal');
+  if (calFlag === 'connected') {
+    if (status?.connected === true) {
+      return {
+        outcome: 'connected',
+        username: status.username ?? params.get('username') ?? null,
+      };
+    }
+    return {
+      outcome: 'not_connected',
+      message:
+        'Cal redirected back, but the server does not show an active connection. Reconnect Cal.com or use manual username/link setup.',
+    };
+  }
+  if (calFlag === 'oauth_error') {
+    return {
+      outcome: 'error',
+      message:
+        params.get('error_description') || params.get('error') || 'Cal authorization failed',
+    };
+  }
+  return { outcome: 'none' };
 }

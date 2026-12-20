@@ -174,10 +174,8 @@ export function Settings() {
   const [calSlug, setCalSlug] = useState('');
   const [calUsername, setCalUsername] = useState('');
   const [calBookingUrl, setCalBookingUrl] = useState('');
-  const [calWebhookSecret, setCalWebhookSecret] = useState('');
   const [calDisplayName, setCalDisplayName] = useState('');
   const [calWebhookPath, setCalWebhookPath] = useState('/api/cal/webhook');
-  const [platformWebhookSecret, setPlatformWebhookSecret] = useState('');
   const [calSaving, setCalSaving] = useState(false);
   const [calLoaded, setCalLoaded] = useState(false);
   const calHost = isCalHostMode();
@@ -276,10 +274,6 @@ export function Settings() {
           setCalBookingUrl(cal.calBookingUrl || '');
           setCalDisplayName(cal.displayName || '');
           setCalWebhookPath(cal.webhookPath || '/api/cal/webhook');
-          setPlatformWebhookSecret(
-            (cal as { platformWebhookSecret?: string }).platformWebhookSecret ||
-              '',
-          );
           setCalLoaded(true);
         } catch {
           setCalLoaded(false);
@@ -1091,11 +1085,6 @@ export function Settings() {
       setCalBookingUrl(result.calBookingUrl || '');
       setCalDisplayName(result.displayName || '');
       setCalWebhookPath(result.webhookPath || '/api/cal/webhook');
-      setPlatformWebhookSecret(
-        (result as { platformWebhookSecret?: string }).platformWebhookSecret ||
-          platformWebhookSecret,
-      );
-      setCalWebhookSecret('');
       setCalLoaded(true);
       toast({ title: 'Cal settings saved', description: 'Public book link updated.' });
     } catch (err) {
@@ -1122,7 +1111,6 @@ export function Settings() {
     ? appOriginPath(`/book/${calSlug.trim().toLowerCase()}`)
     : '';
   const webhookFullUrl = `${window.location.origin}/api/cal/webhook`;
-  const webhookSecretDisplay = platformWebhookSecret || calWebhookSecret;
 
   const handleTestIntake = async () => {
     setIntakeTesting(true);
@@ -2147,12 +2135,13 @@ export function Settings() {
             )}
           </div>
           <div className="rounded-lg border bg-muted/50 p-3 space-y-3">
-            <p className="text-sm font-medium">Cal webhook (same for everyone)</p>
+            <p className="text-sm font-medium">Cal webhook (same URL for everyone)</p>
             <p className="text-xs text-muted-foreground">
               Cal.com usernames are unique — there is only one{" "}
-              <span className="font-mono">cal.com/your-cal-username</span>. All notaries paste{" "}
-              <strong>this same URL and secret</strong> into their own Cal account. Incoming
-              bookings go only to the notary whose username matches.
+              <span className="font-mono">cal.com/your-cal-username</span>. All notaries paste this
+              same Subscriber URL into their own Cal account. Incoming bookings go only to the
+              notary whose username matches. Webhook secrets are managed on the server and are
+              never shown or copied here.
             </p>
             <div>
               <p className="text-xs text-muted-foreground mb-1">Subscriber URL</p>
@@ -2167,28 +2156,9 @@ export function Settings() {
                 <Copy className="w-3 h-3" /> Copy webhook URL
               </Button>
             </div>
-            {webhookSecretDisplay ? (
-              <div>
-                <p className="text-xs text-muted-foreground mb-1">Shared secret</p>
-                <p className="text-sm font-mono break-all">{webhookSecretDisplay}</p>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="gap-1 mt-2"
-                  onClick={() => void copyText("Webhook secret", webhookSecretDisplay)}
-                >
-                  <Copy className="w-3 h-3" /> Copy secret
-                </Button>
-              </div>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                Save Cal settings once (with Zo token) to load the shared secret.
-              </p>
-            )}
             <p className="text-xs text-muted-foreground">
-              Cal → Settings → Developer → Webhooks → New → paste URL + secret → enable Booking
-              Created (and Cancelled/Rescheduled if you want).
+              Cal → Settings → Developer → Webhooks → New → paste the Subscriber URL → enable
+              Booking Created (and Cancelled/Rescheduled if you want).
             </p>
           </div>
           {publicBookUrl && (
