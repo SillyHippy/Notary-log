@@ -15,7 +15,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useToast } from '@/hooks/use-toast';
-import { appOriginPath } from '@/lib/app-path';
+import { publicOriginPath } from '@/lib/app-path';
 import { parseCalBookingUrl } from '@/lib/cal-link';
 import {
   calConnectAvailability,
@@ -274,12 +274,12 @@ export function CalSetupPanel({ onTokenChange }: CalSetupPanelProps) {
   };
 
   const publicBookUrl = bookSlug.trim()
-    ? appOriginPath(`/book/${bookSlug.trim().toLowerCase()}`)
+    ? publicOriginPath(`/book/${bookSlug.trim().toLowerCase()}`)
     : calUsername.trim()
-      ? appOriginPath(`/book/${calUsername.trim().toLowerCase()}`)
+      ? publicOriginPath(`/book/${calUsername.trim().toLowerCase()}`)
       : '';
 
-  const webhookUrl = appOriginPath('/api/cal/webhook');
+  const webhookUrl = publicOriginPath('/api/cal/webhook');
   const connectAvailability = useMemo(
     () => calConnectAvailability(oauth, oauthStatusError),
     [oauth, oauthStatusError],

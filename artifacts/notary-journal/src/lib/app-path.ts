@@ -1,8 +1,13 @@
-import { resolveNativeApiUrl } from '@/lib/nativePlatform';
+import {
+  getNativeApiBase,
+  isNativePlatform,
+  resolveNativeApiUrl,
+} from '@/lib/nativePlatform';
 
 /** App base path from Vite (e.g. "" or "/notary"). */
 export function appBasePath(): string {
-  return import.meta.env.BASE_URL.replace(/\/$/, '') || '';
+  const base = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL;
+  return (base ?? '').replace(/\/$/, '') || '';
 }
 
 /** In-app route path with base prefix (for window.location or absolute URLs). */
@@ -15,6 +20,19 @@ export function appPath(path: string): string {
 /** Full URL for an in-app route on the current origin. */
 export function appOriginPath(path: string): string {
   return `${window.location.origin}${appPath(path)}`;
+}
+
+/**
+ * Full absolute URL for SHAREABLE routes (book links, intake links, webhook
+ * subscriber URLs) — anything the user copies or sends off-device.
+ * Inside the Capacitor native shell window.location.origin is the synthetic
+ * https://app.notarylog.native, so public URLs must point at the production
+ * API origin instead (VITE_NATIVE_API_URL override respected). On web/PWA this
+ * is identical to appOriginPath.
+ */
+export function publicOriginPath(path: string): string {
+  if (isNativePlatform()) return `${getNativeApiBase()}${appPath(path)}`;
+  return appOriginPath(path);
 }
 
 /** Strip the Vite base prefix from a browser pathname (e.g. /notary/intake → /intake). */
