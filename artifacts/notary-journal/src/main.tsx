@@ -36,7 +36,10 @@ if (isNativePlatform()) {
     // server saw it): let the server consume the code first, then route using
     // whatever the server redirect produced (falls back to the raw params).
     if (callback.kind === "cal-oauth" && callback.params.code && !callback.params.cal) {
-      void fetch(callback.url, { credentials: "include", redirect: "follow" })
+      // Native flow: the PKCE verifier lives server-side (state row), so no
+      // cookies are needed — and `credentials: "include"` would be rejected
+      // by the wildcard Access-Control-Allow-Origin the API returns.
+      void fetch(callback.url, { redirect: "follow" })
         .then((res) => {
           let params = callback.params;
           try {

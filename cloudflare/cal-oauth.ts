@@ -236,6 +236,7 @@ async function ensureStateSchema(env: OAuthEnv): Promise<void> {
       for (const ddl of [
         "ALTER TABLE nl_cal_states ADD COLUMN nonce_hash TEXT",
         "ALTER TABLE nl_cal_states ADD COLUMN code_challenge TEXT",
+        "ALTER TABLE nl_cal_states ADD COLUMN code_verifier TEXT",
       ]) {
         try {
           await env.CAL_DB.prepare(ddl).run();
@@ -847,11 +848,12 @@ async function consumeState(
   returnTarget: string;
   nonceHash: string | null;
   codeChallenge: string | null;
+  codeVerifier: string | null;
 } | null> {
   if (!state || state.length > 256) return null;
   const now = Date.now();
   const row = await env.CAL_DB.prepare(
-    "SELECT user_id, origin, expires_at, nonce_hash, code_challenge FROM nl_cal_states WHERE state = ?",
+    "SELECT user_id, origin, expires_at, nonce_hash, code_challenge, code_verifier FROM nl_cal_states WHERE state = ?",
   )
     .bind(state)
     .first<{
@@ -860,6 +862,7 @@ async function consumeState(
       expires_at: number;
       nonce_hash: string | null;
       code_challenge: string | null;
+      code_verifier: string | null;
     }>();
   if (!row) return null;
   const del = await env.CAL_DB.prepare(
@@ -875,6 +878,7 @@ async function consumeState(
     returnTarget: stateReturnTarget(state),
     nonceHash: row.nonce_hash ?? null,
     codeChallenge: row.code_challenge ?? null,
+    codeVerifier: row.code_verifier ?? null,
   };
 }
 
@@ -1083,6 +1087,11 @@ async function handleStart(
 
   // Browser binding: high-entropy nonce + PKCE verifier live only in the
   // HttpOnly cookie; the state row stores SHA-256(nonce) and S256(verifier).
+  // Native flows (Capacitor shell) cannot use the cookie: the WebView cookie
+  // jar is not shared with the system browser that completes the callback, so
+  // the verifier is stored server-side and the state row carries NULL
+  // nonce_hash to mark the native flow (still one-use + user-bound + TTL).
+  const nativeFlow = returnTarget === RETURN_NATIVE;
   const nonce = randomHex(32);
   const nonceHash = await sha256Hex(nonce);
   const codeVerifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -1090,9 +1099,17 @@ async function handleStart(
 
   const state = `${randomHex(24)}.${returnTarget}`;
   await env.CAL_DB.prepare(
-    "INSERT INTO nl_cal_states (state, user_id, origin, expires_at, nonce_hash, code_challenge) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO nl_cal_states (state, user_id, origin, expires_at, nonce_hash, code_challenge, code_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
   )
-    .bind(state, user.id, cfg.fixedOrigin, now + STATE_TTL_MS, nonceHash, codeChallenge)
+    .bind(
+      state,
+      user.id,
+      cfg.fixedOrigin,
+      now + STATE_TTL_MS,
+      nativeFlow ? null : nonceHash,
+      codeChallenge,
+      nativeFlow ? codeVerifier : null,
+    )
     .run();
 
   const authorize = new URL(CAL_AUTH_URL);
@@ -1115,7 +1132,7 @@ async function handleStart(
       returnTarget,
     },
     200,
-    { "Set-Cookie": cookie },
+    nativeFlow ? {} : { "Set-Cookie": cookie },
   );
 }
 
@@ -1147,18 +1164,29 @@ async function handleCallback(
   }
   const returnTarget = consumed.returnTarget;
 
-  // Fail closed: the callback must come from the same browser that started the
-  // flow (nonce cookie hash) and carry the PKCE verifier for the stored challenge.
-  // The state row is already consumed above, so a rejected callback cannot be replayed.
-  const binding = await verifyBrowserBinding(
-    readCookie(request, NONCE_COOKIE),
-    consumed.nonceHash,
-    consumed.codeChallenge,
-  );
-  if (!binding.ok || !binding.codeVerifier) {
-    return errorJson(400, "invalid_nonce", "OAuth browser binding check failed");
+  // Fail closed: web flows require the same browser that started the flow
+  // (nonce cookie hash) and the PKCE verifier from that cookie. Native flows
+  // (nonce_hash NULL, started from the Capacitor shell) complete in the system
+  // browser or via App Links — a different cookie jar — so the verifier is
+  // read from the consumed state row instead. The state row is already consumed
+  // above, so a rejected or completed callback cannot be replayed.
+  let codeVerifier: string | null;
+  if (consumed.nonceHash === null) {
+    codeVerifier = consumed.codeVerifier;
+    if (!codeVerifier) {
+      return errorJson(400, "invalid_state", "OAuth native binding missing");
+    }
+  } else {
+    const binding = await verifyBrowserBinding(
+      readCookie(request, NONCE_COOKIE),
+      consumed.nonceHash,
+      consumed.codeChallenge,
+    );
+    if (!binding.ok || !binding.codeVerifier) {
+      return errorJson(400, "invalid_nonce", "OAuth browser binding check failed");
+    }
+    codeVerifier = binding.codeVerifier;
   }
-  const codeVerifier = binding.codeVerifier;
 
   if (providerError) {
     return settingsErrorRedirect(cfg, returnTarget, "provider_denied");

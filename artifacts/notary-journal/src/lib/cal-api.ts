@@ -1,5 +1,6 @@
 import { getSettings, saveSettings } from '@/lib/db';
 import { apiPath } from '@/lib/app-path';
+import { isNativePlatform } from '@/lib/nativePlatform';
 
 let ensureInflight: Promise<{ token: string; name: string; email: string }> | null = null;
 
@@ -416,7 +417,13 @@ export async function getCalOAuthStatus(authToken?: string): Promise<CalOAuthSta
 
 export async function startCalOAuth(authToken?: string): Promise<{ authorizeUrl: string }> {
   const token = await resolveNotaryToken(authToken);
-  const res = await fetch(apiPath('/api/cal/oauth/start'), {
+  // Native shell: request the native return target so the server stores the
+  // PKCE verifier server-side (the WebView cookie jar is not shared with the
+  // system browser that completes the callback).
+  const startPath = isNativePlatform()
+    ? '/api/cal/oauth/start?return=native'
+    : '/api/cal/oauth/start';
+  const res = await fetch(apiPath(startPath), {
     headers: authHeaders(token),
   });
   const { data, errorMessage } = await parseCalJsonResponse<

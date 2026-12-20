@@ -34,6 +34,7 @@ import {
   type CalOAuthStatus,
 } from '@/lib/cal-api';
 import { getSettings, saveSettings } from '@/lib/db';
+import { isNativePlatform } from '@/lib/nativePlatform';
 
 type StepState = 'done' | 'current' | 'upcoming';
 
@@ -330,6 +331,38 @@ export function CalSetupPanel({ onTokenChange, collapsed, onToggleCollapse }: Ca
       const { authorizeUrl } = await startCalOAuth(authToken);
       if (!isTrustedCalAuthorizeUrl(authorizeUrl)) {
         throw new Error('Untrusted Cal authorize URL — refusing to redirect.');
+      }
+      if (isNativePlatform()) {
+        // Native shell: the authorize page opens in the system browser. The
+        // app stays on this screen, so the button must not spin forever; when
+        // the user returns (app becomes visible again), re-check the real
+        // server status instead of trusting anything about the redirect.
+        window.location.href = authorizeUrl;
+        window.setTimeout(() => setOauthBusy(false), 1200);
+        const refreshOnReturn = (): void => {
+          void (async () => {
+            try {
+              const workingToken = await resolveWorkingNotaryToken({});
+              const freshStatus = await getCalOAuthStatus(workingToken);
+              setOauth(freshStatus);
+              setOauthStatusError(null);
+              await loadCalConfig(workingToken);
+              if (freshStatus.connected) {
+                toast({
+                  title: 'Cal connected',
+                  description: freshStatus.username
+                    ? `Linked as ${freshStatus.username}`
+                    : 'OAuth connected. Profile and webhook syncing.',
+                });
+              }
+            } catch {
+              /* user returned before connecting — leave current state */
+            }
+          })();
+        };
+        document.addEventListener('visibilitychange', refreshOnReturn, { once: true });
+        window.addEventListener('focus', refreshOnReturn, { once: true });
+        return;
       }
       window.location.href = authorizeUrl;
     } catch (err) {

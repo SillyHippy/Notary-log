@@ -18,6 +18,8 @@ export const NATIVE_DEFAULT_API_BASE = NATIVE_SITE_ORIGIN;
 
 /** Cal.com OAuth HTTPS callback (server route: server/cal-oauth.ts GET /api/cal/oauth/callback). */
 export const NATIVE_CAL_OAUTH_CALLBACK_URL = `${NATIVE_SITE_ORIGIN}/api/cal/oauth/callback`;
+/** Cal.com OAuth native scheme return (server native success redirect: notarylog://oauth/return). */
+export const CAL_OAUTH_SCHEME_RETURN_URL = "notarylog://oauth/return";
 /** Google Drive GIS return bounce (route TBD on server — see docs/android-capacitor-scaffold.md). */
 export const NATIVE_DRIVE_CALLBACK_URL = `${NATIVE_SITE_ORIGIN}/api/gdrive/oauth/callback`;
 
@@ -95,14 +97,16 @@ function matchesCallbackBase(url: string, base: string): boolean {
 }
 
 /**
- * Accept only the two HTTPS OAuth return URLs this app registers for
- * (App Links: autoVerify intent-filter + public/.well-known/assetlinks.json).
+ * Accept only the OAuth return URLs this app registers for (App Links:
+ * autoVerify intent-filter + public/.well-known/assetlinks.json, plus the
+ * notarylog:// custom scheme the server's native success redirect uses).
  * Anything else — other hosts, other paths — returns null.
  */
 export function parseNativeCallbackUrl(url: string | null | undefined): NativeCallback | null {
   if (!url || typeof url !== "string") return null;
   let kind: NativeCallbackKind | null = null;
   if (matchesCallbackBase(url, NATIVE_CAL_OAUTH_CALLBACK_URL)) kind = "cal-oauth";
+  else if (matchesCallbackBase(url, CAL_OAUTH_SCHEME_RETURN_URL)) kind = "cal-oauth";
   else if (matchesCallbackBase(url, NATIVE_DRIVE_CALLBACK_URL)) kind = "google-drive";
   if (!kind) return null;
 
