@@ -3,6 +3,10 @@
  * Isolation: bookings scoped by user_token.
  * Shared webhook: POST /api/cal/webhook routes by unique Cal username
  * (Cal.com usernames are globally unique — no two people share cal.com/same-name).
+ *
+ * Credential containment: webhook secrets are never returned by any endpoint;
+ * the platform secret is only used to VERIFY inbound webhooks, and manual
+ * username edits are blocked for OAuth-linked accounts.
  */
 import type { Database } from "bun:sqlite";
 import { createHmac, timingSafeEqual, randomBytes } from "node:crypto";
@@ -50,6 +54,7 @@ function json(data: unknown, init: ResponseInit = {}) {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      "Cache-Control": "no-store",
       ...init.headers,
     },
   });
@@ -468,20 +473,18 @@ export async function handleCalRoutes(
     }
   }
 
-  // GET /api/cal/platform — webhook URL public; secret requires a valid notary token
+  // GET /api/cal/platform — public metadata only; webhook credentials are
+  // per-owner and never published here.
   if (path === "/api/cal/platform" && request.method === "GET") {
     const origin = requestOrigin(request, url);
     const webhookPath = "/api/cal/webhook";
-    const reqToken = getNotaryToken(request, url);
-    const reqUser = reqToken ? validateToken(db, reqToken) : null;
-    const platformSecret = reqUser ? await getPlatformWebhookSecret() : null;
     return json(
       {
         webhookPath,
         webhookUrl: `${origin}${webhookPath}`,
-        webhookSecret: platformSecret || null,
+        webhookSecret: null,
         instructions:
-          "Paste webhook URL + secret into each notary's own Cal account. Routing uses organizer.username.",
+          "Connect your own Cal.com account in Settings (OAuth configures a per-account webhook automatically) or link your Cal username manually. Routing uses organizer.username.",
       },
       { headers },
     );
@@ -555,6 +558,22 @@ export async function handleCalRoutes(
       body = (await request.json()) as typeof body;
     } catch {
       return json({ error: "Invalid JSON" }, { status: 400, headers });
+    }
+
+    // OAuth-linked owners manage their Cal link through the OAuth connection;
+    // block manual overwrites of the linked username (including clearing it).
+    const linkedRow = db
+      .query(`SELECT cal_oauth_access_token_enc FROM users WHERE token = ?`)
+      .get(token) as { cal_oauth_access_token_enc: string | null } | null;
+    const linked = !!linkedRow?.cal_oauth_access_token_enc;
+    if (linked && body.calBookingUrl !== undefined) {
+      return json(
+        {
+          error:
+            "Your Cal link is managed by the connected Cal.com account. Disconnect Cal.com in Settings to change it manually.",
+        },
+        { status: 409, headers },
+      );
     }
 
     const updates: string[] = [];
@@ -668,11 +687,9 @@ export async function handleCalRoutes(
         calBookingUrl: row.cal_booking_url,
         calUsername: row.cal_username,
         displayName: row.display_name || row.name,
-        hasWebhookSecret: true,
+        linked,
+        hasWebhookSecret: linked || !!row.cal_webhook_secret,
         webhookPath: `/api/cal/webhook`,
-        webhookUrlHint:
-          "Same URL + secret for every notary. Cal routes by your unique Cal username.",
-        platformWebhookSecret: await getPlatformWebhookSecret(),
       },
       { headers },
     );
@@ -687,29 +704,31 @@ export async function handleCalRoutes(
     }
     const row = db
       .query(
-        `SELECT slug, cal_booking_url, cal_webhook_secret, display_name, name, cal_username
+        `SELECT cal_oauth_access_token_enc, cal_webhook_secret, slug, cal_booking_url,
+                display_name, name, cal_username
          FROM users WHERE token = ?`,
       )
       .get(token) as {
+      cal_oauth_access_token_enc: string | null;
+      cal_webhook_secret: string | null;
       slug: string | null;
       cal_booking_url: string | null;
-      cal_webhook_secret: string | null;
       display_name: string | null;
       name: string;
       cal_username: string | null;
-    };
-    const platformSecret = await getPlatformWebhookSecret();
+    } | null;
+    const linked = !!row?.cal_oauth_access_token_enc;
     return json(
       {
-        slug: row.slug,
-        calBookingUrl: row.cal_booking_url,
-        calUsername: row.cal_username,
-        displayName: row.display_name || row.name,
-        hasWebhookSecret: true,
+        slug: row?.slug,
+        calBookingUrl: row?.cal_booking_url,
+        calUsername: row?.cal_username,
+        displayName: row?.display_name || row?.name,
+        linked,
+        hasWebhookSecret: linked || !!row?.cal_webhook_secret,
         webhookPath: `/api/cal/webhook`,
-        platformWebhookSecret: platformSecret,
         webhookInstructions:
-          "In Cal → Settings → Developer → Webhooks: paste the shared URL and shared secret. Every notary uses the same pair. Bookings land only on the notary whose Cal username matches (Cal usernames are unique).",
+          "Connect Cal.com in Settings (per-account webhook is configured automatically) or link your Cal username manually — routing uses organizer.username.",
       },
       { headers },
     );
