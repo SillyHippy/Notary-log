@@ -176,7 +176,13 @@ export function migrateOAuthSchema(db: Database): void {
 
 function deriveKeyFallback(): Buffer {
   // Last-resort key from client secret (still better than plaintext). Prefer env key.
-  const secret = process.env.CAL_OAUTH_CLIENT_SECRET || "notary-log-cal-oauth";
+  // S6: no constant fallback — without a secret there is no usable key.
+  const secret = process.env.CAL_OAUTH_CLIENT_SECRET || "";
+  if (!secret) {
+    throw new Error(
+      "No CAL_TOKEN_ENCRYPTION_KEY or CAL_OAUTH_CLIENT_SECRET available for token encryption",
+    );
+  }
   return createHash("sha256").update(`notary-log-cal:${secret}`).digest();
 }
 
@@ -184,27 +190,57 @@ function getKey(env: OAuthEnv): Buffer {
   return env.encryptionKey || deriveKeyFallback();
 }
 
-/** AES-256-GCM encrypt → base64(iv|tag|ciphertext) */
-export function encryptToken(plaintext: string, env: OAuthEnv): string {
+/**
+ * AAD binds ciphertext to its owner (the notary account token) so a blob
+ * stolen from one account cannot be restored/used on another (S2/S5).
+ * Owner-only (origin deliberately NOT bound: the binding backup/restore API
+ * carries no origin and this host is reachable under multiple aliases).
+ */
+export function aadFor(userToken: string): string {
+  return `notary-log-cal-oauth-binding-v2:${userToken}`;
+}
+
+/** v2 blobs are owner-bound via AAD; legacy blobs decrypt without AAD. */
+export const TOKEN_BLOB_VERSION = "v2.";
+
+/** AES-256-GCM encrypt → [v2.]base64(iv|tag|ciphertext) */
+export function encryptToken(
+  plaintext: string,
+  env: OAuthEnv,
+  aad?: string,
+): string {
   const key = getKey(env);
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
+  if (aad) cipher.setAAD(Buffer.from(aad, "utf8"));
   const enc = Buffer.concat([
     cipher.update(plaintext, "utf8"),
     cipher.final(),
   ]);
   const tag = cipher.getAuthTag();
-  return Buffer.concat([iv, tag, enc]).toString("base64");
+  const payload = Buffer.concat([iv, tag, enc]).toString("base64");
+  return aad ? `${TOKEN_BLOB_VERSION}${payload}` : payload;
 }
 
-export function decryptToken(payload: string, env: OAuthEnv): string {
+export function decryptToken(
+  payload: string,
+  env: OAuthEnv,
+  aad?: string,
+): string {
   const key = getKey(env);
+  let isV2 = false;
+  if (payload.startsWith(TOKEN_BLOB_VERSION)) {
+    isV2 = true;
+    if (!aad) throw new Error("Owner-bound token blob requires AAD");
+    payload = payload.slice(TOKEN_BLOB_VERSION.length);
+  }
   const buf = Buffer.from(payload, "base64");
   if (buf.length < 12 + 16 + 1) throw new Error("Invalid token blob");
   const iv = buf.subarray(0, 12);
   const tag = buf.subarray(12, 28);
   const data = buf.subarray(28);
   const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  if (isV2) decipher.setAAD(Buffer.from(aad!, "utf8"));
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(data), decipher.final()]).toString(
     "utf8",
@@ -246,26 +282,48 @@ function stateSigningKey(env: OAuthEnv): Buffer {
 }
 
 /**
- * Signed state embeds notary token + expiry so callback does not depend only on SQLite.
+ * Signed state carries ONLY a server-side state id + origin + expiry — the
+ * notary account token never leaves the server (BLOCKER fix). The id maps
+ * to the user in the oauth_states table (server-side pending-flow record).
  * Format: base64url(payloadJson).base64url(hmac)
  */
-function createSignedState(userToken: string, env: OAuthEnv, ttlMs = 30 * 60 * 1000): string {
+function createSignedState(
+  db: Database,
+  userToken: string,
+  env: OAuthEnv,
+  origin = "",
+  ttlMs = 30 * 60 * 1000,
+): string {
+  const stateId = randomBytes(32).toString("base64url");
   const payload = {
-    t: userToken,
+    s: stateId,
+    o: origin,
     e: Date.now() + ttlMs,
-    n: randomBytes(16).toString("hex"),
   };
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const sig = createHmac("sha256", stateSigningKey(env))
     .update(body)
     .digest("base64url");
-  return `${body}.${sig}`;
+  const signed = `${body}.${sig}`;
+  const expiresAt = new Date(Date.now() + ttlMs)
+    .toISOString()
+    .replace("T", " ")
+    .replace(/\.\d{3}Z$/, "");
+  db.run(
+    `INSERT OR REPLACE INTO oauth_states (state, user_token, expires_at) VALUES (?, ?, ?)`,
+    [stateId, userToken, expiresAt],
+  );
+  return signed;
 }
 
+/**
+ * Verify signed state envelope → server-side state id. Legacy payloads
+ * (which embedded the account token as `t`) are rejected.
+ */
 function verifySignedState(
   state: string,
   env: OAuthEnv,
-): { userToken: string; nonce: string } | null {
+): { stateId: string; origin: string } | null {
   const parts = state.split(".");
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
@@ -279,70 +337,84 @@ function verifySignedState(
   try {
     const payload = JSON.parse(
       Buffer.from(body, "base64url").toString("utf8"),
-    ) as { t?: string; e?: number; n?: string };
-    if (!payload.t || typeof payload.t !== "string") return null;
+    ) as { s?: string; o?: string; e?: number; t?: string; n?: string };
+    if (payload.t) return null; // legacy token-bearing state — never accept
+    if (!payload.s || typeof payload.s !== "string") return null;
+    if (payload.s.length < 24) return null;
     if (!payload.e || typeof payload.e !== "number") return null;
     if (payload.e < Date.now()) return null;
-    return { userToken: payload.t, nonce: payload.n || "" };
+    return {
+      stateId: payload.s,
+      origin: typeof payload.o === "string" ? payload.o : "",
+    };
   } catch {
     return null;
   }
 }
 
 /**
- * Resolve notary token for callback: prefer signed state; fall back to DB row.
- * Marks nonce one-time in DB when possible (best-effort anti-replay).
+ * Atomic one-time consume: flips user_token to 'used:<token>' only on the
+ * first use; a concurrent/duplicate caller gets alreadyUsed=true.
  */
-function resolveOAuthState(
+function consumeOAuthState(
+  db: Database,
+  key: string,
+): { userToken: string; alreadyUsed: boolean } {
+  const row = db
+    .query(
+      `UPDATE oauth_states SET user_token = 'used:' || user_token
+       WHERE state = ? AND user_token NOT LIKE 'used:%' AND user_token != 'used'
+       RETURNING user_token`,
+    )
+    .get(key) as { user_token: string } | null;
+  if (row?.user_token?.startsWith("used:")) {
+    return { userToken: row.user_token.slice(5), alreadyUsed: false };
+  }
+  return { userToken: "", alreadyUsed: true };
+}
+
+/** Token whose state was already consumed (for replay-after-success UX). */
+function consumedStateUser(db: Database, key: string): string | null {
+  const row = db
+    .query(`SELECT user_token FROM oauth_states WHERE state = ?`)
+    .get(key) as { user_token: string } | null;
+  if (!row) return null;
+  if (row.user_token.startsWith("used:")) return row.user_token.slice(5);
+  return null;
+}
+
+/**
+ * Resolve notary token for callback. The state is consumed atomically
+ * exactly once; a consumed state is reported as replay and the caller must
+ * never re-run the code exchange for it.
+ */
+export function resolveOAuthState(
   db: Database,
   state: string,
   env: OAuthEnv,
 ): { userToken: string; source: "signed" | "db"; replay: boolean } | null {
   const signed = verifySignedState(state, env);
   if (signed) {
-    // Best-effort one-time: if nonce was already consumed, flag replay
-    const nonceKey = `s:${signed.nonce || state.slice(0, 32)}`;
-    const existing = db
-      .query(`SELECT user_token FROM oauth_states WHERE state = ?`)
-      .get(nonceKey) as { user_token: string } | null;
-
-    if (existing?.user_token === "used") {
-      return { userToken: signed.userToken, source: "signed", replay: true };
+    const res = consumeOAuthState(db, signed.stateId);
+    if (!res.alreadyUsed) {
+      return { userToken: res.userToken, source: "signed", replay: false };
     }
-
-    // Mark consumed (store under nonce key)
-    const exp = new Date(Date.now() + 60 * 60 * 1000)
-      .toISOString()
-      .replace("T", " ")
-      .replace(/\.\d{3}Z$/, "");
-    try {
-      db.run(`DELETE FROM oauth_states WHERE state = ?`, [nonceKey]);
-      db.run(
-        `INSERT INTO oauth_states (state, user_token, expires_at) VALUES (?, ?, ?)`,
-        [nonceKey, "used", exp],
-      );
-    } catch {
-      /* ignore */
-    }
-
-    // Also clear legacy random-state rows if any
-    try {
-      db.run(`DELETE FROM oauth_states WHERE state = ?`, [state]);
-    } catch {
-      /* ignore */
-    }
-
-    return { userToken: signed.userToken, source: "signed", replay: false };
+    // Valid signature but the state id was already consumed (or unknown) —
+    // reject: replay must not re-run the exchange.
+    const prev = consumedStateUser(db, signed.stateId);
+    return { userToken: prev || "", source: "signed", replay: true };
   }
 
-  // Legacy DB-only state (pre-fix sessions)
+  // Legacy DB-only state (pre-fix sessions): random/legacy key rows.
   purgeExpiredStates(db);
-  const st = db
-    .query(`SELECT user_token, expires_at FROM oauth_states WHERE state = ?`)
-    .get(state) as { user_token: string; expires_at: string } | null;
-  if (!st?.user_token || st.user_token === "used") return null;
-  db.run(`DELETE FROM oauth_states WHERE state = ?`, [state]);
-  return { userToken: st.user_token, source: "db", replay: false };
+  const row = db
+    .query(
+      `DELETE FROM oauth_states WHERE state = ? AND user_token != 'used'
+       RETURNING user_token`,
+    )
+    .get(state) as { user_token: string } | null;
+  if (!row?.user_token || row.user_token.startsWith("used:")) return null;
+  return { userToken: row.user_token, source: "db", replay: false };
 }
 
 function settingsRedirect(
@@ -497,9 +569,9 @@ function storeTokens(
   env: OAuthEnv,
   tokens: ReturnType<typeof unwrapTokens>,
 ): void {
-  const accessEnc = encryptToken(tokens.access_token, env);
+  const accessEnc = encryptToken(tokens.access_token, env, aadFor(userToken));
   const refreshEnc = tokens.refresh_token
-    ? encryptToken(tokens.refresh_token, env)
+    ? encryptToken(tokens.refresh_token, env, aadFor(userToken))
     : null;
   const exp = expiresAtIso(tokens.expires_in);
   const now = new Date().toISOString();
@@ -561,7 +633,7 @@ async function getValidAccessToken(
 
   if (!needsRefresh) {
     try {
-      return decryptToken(row.cal_oauth_access_token_enc, env);
+      return decryptToken(row.cal_oauth_access_token_enc, env, aadFor(userToken));
     } catch {
       return null;
     }
@@ -569,14 +641,18 @@ async function getValidAccessToken(
 
   if (!row.cal_oauth_refresh_token_enc) {
     try {
-      return decryptToken(row.cal_oauth_access_token_enc, env);
+      return decryptToken(row.cal_oauth_access_token_enc, env, aadFor(userToken));
     } catch {
       return null;
     }
   }
 
   try {
-    const refresh = decryptToken(row.cal_oauth_refresh_token_enc, env);
+    const refresh = decryptToken(
+      row.cal_oauth_refresh_token_enc,
+      env,
+      aadFor(userToken),
+    );
     const tokens = await refreshAccessToken(env, refresh);
     storeTokens(db, userToken, env, tokens);
     return tokens.access_token;
@@ -969,15 +1045,28 @@ export async function handleCalOAuthRoutes(
       return json({ error: "No OAuth binding in payload" }, { status: 400, headers });
     }
 
-    // Validate ciphertext is decryptable with THIS host key before writing
+    // Owner-bound ciphertext (v2): only decryptable with the AAD of the SAME
+    // account token that created it — cross-user restore is rejected here.
+    // Legacy (pre-AAD) blobs prove no owner and are refused.
+    const accessEnc = String(b.accessTokenEnc);
+    if (!accessEnc.startsWith(TOKEN_BLOB_VERSION)) {
+      return json(
+        {
+          error:
+            "OAuth binding backup predates owner binding. Connect Cal.com again to create a new backup.",
+        },
+        { status: 400, headers },
+      );
+    }
     try {
-      decryptToken(String(b.accessTokenEnc), env);
-      if (b.refreshTokenEnc) decryptToken(String(b.refreshTokenEnc), env);
+      decryptToken(accessEnc, env, aadFor(token));
+      if (b.refreshTokenEnc)
+        decryptToken(String(b.refreshTokenEnc), env, aadFor(token));
     } catch {
       return json(
         {
           error:
-            "OAuth binding cannot be decrypted on this host (different encryption key or corrupt backup). Connect Cal.com again.",
+            "OAuth binding cannot be restored on this account (created for a different account or a different host key). Connect Cal.com again.",
         },
         { status: 400, headers },
       );
@@ -1084,20 +1173,15 @@ export async function handleCalOAuthRoutes(
     }
 
     purgeExpiredStates(db);
-    // Self-contained signed state (primary). Also mirror to DB for diagnostics.
-    const state = createSignedState(token, env, 30 * 60 * 1000);
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000)
-      .toISOString()
-      .replace("T", " ")
-      .replace(/\.\d{3}Z$/, "");
-    try {
-      db.run(
-        `INSERT OR REPLACE INTO oauth_states (state, user_token, expires_at) VALUES (?, ?, ?)`,
-        [state.slice(0, 200), token, expiresAt],
-      );
-    } catch (e) {
-      console.warn("oauth_states insert failed (signed state still works):", e);
-    }
+    // Signed state carries ONLY state id + origin + expiry — the account
+    // token stays server-side in oauth_states (BLOCKER fix).
+    const state = createSignedState(
+      db,
+      token,
+      env,
+      requestOrigin(request, url),
+      30 * 60 * 1000,
+    );
 
     const authorizeUrl = new URL(CAL_AUTH_URL);
     authorizeUrl.searchParams.set("client_id", env.clientId);
@@ -1159,16 +1243,20 @@ export async function handleCalOAuthRoutes(
       });
     }
 
-    // Double callback after success: code already spent → treat as OK if connected
+    // Double callback after success: state is single-use and already
+    // consumed. Never re-run the exchange; redirect connected ONLY if the
+    // user identified by the consumed state is already connected.
     if (resolved.replay) {
-      const row = db
-        .query(
-          `SELECT cal_oauth_access_token_enc, cal_username FROM users WHERE token = ?`,
-        )
-        .get(resolved.userToken) as {
-        cal_oauth_access_token_enc: string | null;
-        cal_username: string | null;
-      } | null;
+      const row = resolved.userToken
+        ? (db
+            .query(
+              `SELECT cal_oauth_access_token_enc, cal_username FROM users WHERE token = ?`,
+            )
+            .get(resolved.userToken) as {
+          cal_oauth_access_token_enc: string | null;
+          cal_username: string | null;
+        } | null)
+        : null;
       if (row?.cal_oauth_access_token_enc) {
         console.log("OAuth replay after success — redirect connected");
         return settingsRedirect(request, url, {
@@ -1176,6 +1264,14 @@ export async function handleCalOAuthRoutes(
           ...(row.cal_username ? { username: row.cal_username } : {}),
         });
       }
+      // Not connected (or unknown user): reject — a replayed state must
+      // never be able to bind a fresh Cal connect onto any account.
+      return settingsRedirect(request, url, {
+        cal: "oauth_error",
+        error: "state_already_used",
+        error_description:
+          "This connect attempt was already used. Tap Connect Cal.com again.",
+      });
     }
 
     if (!validateToken(db, resolved.userToken)) {
