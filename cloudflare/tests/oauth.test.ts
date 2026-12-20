@@ -706,3 +706,60 @@ describe("binding v2 backup restore", () => {
     expect(await res.json()).toEqual({ binding: null });
   });
 });
+
+describe("disabled oauth refuses all six OAuth routes", () => {
+  test("start, callback, sync, disconnect, binding GET/POST all 503 oauth_disabled", async () => {
+    const { d1 } = makeDb();
+    // Valid full config, but CAL_OAUTH_ENABLED unset -> every OAuth route must refuse.
+    const env = makeEnv(d1, { CAL_OAUTH_ENABLED: undefined });
+    const cases: Array<[string, RequestInit]> = [
+      ["/api/cal/oauth/start", { method: "GET" }],
+      ["/api/cal/oauth/callback", { method: "GET" }],
+      ["/api/cal/oauth/sync", { method: "POST" }],
+      ["/api/cal/oauth/disconnect", { method: "POST" }],
+      ["/api/cal/oauth/binding", { method: "GET" }],
+      ["/api/cal/oauth/binding", { method: "POST" }],
+    ];
+    for (const [p, init] of cases) {
+      const request = new Request(`${ORIGIN}${p}`, {
+        ...init,
+        headers: { "X-Notary-Token": TOKEN_A },
+      });
+      const res = await handleCalOAuthRoutes(request, new URL(request.url), env);
+      expect(res, p).not.toBeNull();
+      expect(res!.status, p).toBe(503);
+      const body = (await res!.json()) as { code?: string };
+      expect(body.code, p).toBe("oauth_disabled");
+    }
+    expect(fetchCalls.length).toBe(0);
+  });
+
+  test("enabled=true string does not enable; exact '1' does", async () => {
+    const { d1 } = makeDb();
+    const off = makeEnv(d1, { CAL_OAUTH_ENABLED: "true" });
+    const offRes = await route(off, "/api/cal/oauth/disconnect", {
+      method: "POST",
+      token: TOKEN_A,
+    });
+    expect(offRes.status).toBe(503);
+    expect((await offRes.json()).code).toBe("oauth_disabled");
+
+    const on = makeEnv(d1, { CAL_OAUTH_ENABLED: "1" });
+    const onRes = await route(on, "/api/cal/oauth/disconnect", {
+      method: "POST",
+      token: TOKEN_A,
+    });
+    expect(onRes.status).toBe(200); // not connected -> ok:true body
+  });
+
+  test("status reports legacyWebhookEnabled from the env flag", async () => {
+    const { d1 } = makeDb();
+    const on = makeEnv(d1, { CAL_LEGACY_WEBHOOK_ENABLED: "1" });
+    const onRes = await route(on, "/api/cal/oauth/status", { token: TOKEN_A });
+    expect((await onRes.json()).legacyWebhookEnabled).toBe(true);
+
+    const off = makeEnv(d1, { CAL_LEGACY_WEBHOOK_ENABLED: undefined });
+    const offRes = await route(off, "/api/cal/oauth/status", { token: TOKEN_A });
+    expect((await offRes.json()).legacyWebhookEnabled).toBe(false);
+  });
+});

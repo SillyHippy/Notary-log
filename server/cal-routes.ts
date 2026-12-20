@@ -7,6 +7,10 @@
  * Credential containment: webhook secrets are never returned by any endpoint;
  * the platform secret is only used to VERIFY inbound webhooks, and manual
  * username edits are blocked for OAuth-linked accounts.
+ *
+ * Legacy webhook gate: mirroring cloudflare/cal-handlers.ts, the shared
+ * platform-secret webhook verification only runs when
+ * CAL_LEGACY_WEBHOOK_ENABLED === '1'.
  */
 import type { Database } from "bun:sqlite";
 import { createHmac, timingSafeEqual, randomBytes } from "node:crypto";
@@ -245,6 +249,21 @@ export function requestOrigin(request: Request, url: URL): string {
     return `https://${host}`;
   }
   return `${proto}://${host}`;
+}
+
+/** Legacy shared-secret webhook gate (mirror of cloudflare/cal-handlers.ts). */
+function legacyWebhookEnabled(): boolean {
+  return process.env.CAL_LEGACY_WEBHOOK_ENABLED === "1";
+}
+
+function legacyWebhookDisabled(headers: Record<string, string>): Response {
+  return json(
+    {
+      error: "Cal legacy webhook is disabled",
+      code: "legacy_webhook_disabled",
+    },
+    { status: 503, headers },
+  );
 }
 
 /** One shared secret for all notaries (Cal usernames route the event). */
@@ -736,6 +755,10 @@ export async function handleCalRoutes(
 
   // POST /api/cal/webhook — SHARED for all notaries; route by Cal organizer username
   if (path === "/api/cal/webhook" && request.method === "POST") {
+    // Legacy shared-secret verification gate (mirror of cloudflare/cal-handlers.ts).
+    if (!legacyWebhookEnabled()) {
+      return legacyWebhookDisabled(headers);
+    }
     if (!rateLimit("wh:shared", 300, 60_000)) {
       return json({ error: "Rate limit" }, { status: 429, headers });
     }
@@ -833,6 +856,10 @@ export async function handleCalRoutes(
   // POST /api/cal/webhook/:token — legacy per-token URL (still works)
   const whMatch = path.match(/^\/api\/cal\/webhook\/([^/]+)$/);
   if (whMatch && request.method === "POST") {
+    // Legacy shared-secret verification gate (mirror of cloudflare/cal-handlers.ts).
+    if (!legacyWebhookEnabled()) {
+      return legacyWebhookDisabled(headers);
+    }
     const token = decodeURIComponent(whMatch[1]);
     if (!rateLimit(`wh:${token}`, 120, 60_000)) {
       return json({ error: "Rate limit" }, { status: 429, headers });

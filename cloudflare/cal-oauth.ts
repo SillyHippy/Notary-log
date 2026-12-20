@@ -1202,6 +1202,9 @@ async function handleDisconnect(
   cfg: ResolvedConfig,
   user: UserRow,
 ): Promise<Response> {
+  if (!cfg.enabled) {
+    return errorJson(503, "oauth_disabled", "Cal OAuth is disabled");
+  }
   const conn = await getConnection(env, user.id);
   if (!conn) {
     return json({
@@ -1256,6 +1259,9 @@ async function handleBindingGet(
   cfg: ResolvedConfig,
   user: UserRow,
 ): Promise<Response> {
+  if (!cfg.enabled) {
+    return errorJson(503, "oauth_disabled", "Cal OAuth is disabled");
+  }
   if (!cfg.keyBytes || !cfg.fixedOrigin) {
     return errorJson(
       503,
@@ -1280,6 +1286,9 @@ async function handleBindingPost(
   user: UserRow,
   request: Request,
 ): Promise<Response> {
+  if (!cfg.enabled) {
+    return errorJson(503, "oauth_disabled", "Cal OAuth is disabled");
+  }
   if (!cfg.keyBytes || !cfg.fixedOrigin) {
     return errorJson(
       503,

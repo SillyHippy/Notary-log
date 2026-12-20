@@ -228,6 +228,14 @@ const methods: [RegExp,string][] = [
   [/^\/api\/cal\/oauth\/(?:disconnect|sync)$/, 'POST'],
   [/^\/api\/cal\/oauth\/binding$/, 'GET, POST'],
 ];
+// Journal-only distribution methods table (feedback/intake intake surface).
+const journalMethods: [RegExp,string][] = [
+  [/^\/api\/feedback$/, 'POST'],
+  [/^\/api\/intake-webhook$/, 'POST'],
+  [/^\/api\/intake$/, 'DELETE, GET'],
+];
+// App Link / Universal Link verification files in Cal mode.
+const WELL_KNOWN = new Set(['/.well-known/assetlinks.json','/.well-known/apple-app-site-association']);
 const miss = () => Response.json({error:'Not found'},{status:404});
 async function dispatch(request:Request, url:URL, env:Env, db:D1Database) {
   const path = url.pathname;
@@ -242,6 +250,7 @@ async function dispatch(request:Request, url:URL, env:Env, db:D1Database) {
   if (path === '/api/feedback') return handleFeedback(request,env);
   if (path.startsWith('/api/cal/oauth/')) {
     const cfg = {CAL_DB:db, CAL_OAUTH_ENABLED:env.CAL_OAUTH_ENABLED, CAL_WEBHOOK_SECRET:env.CAL_WEBHOOK_SECRET,
+      CAL_LEGACY_WEBHOOK_ENABLED:env.CAL_LEGACY_WEBHOOK_ENABLED,
       CAL_OAUTH_CLIENT_ID:env.CAL_OAUTH_CLIENT_ID, CAL_OAUTH_CLIENT_SECRET:env.CAL_OAUTH_CLIENT_SECRET,
       CAL_OAUTH_REDIRECT_URI:env.CAL_OAUTH_REDIRECT_URI, CAL_TOKEN_ENCRYPTION_KEY:env.CAL_TOKEN_ENCRYPTION_KEY};
     return await handleCalOAuthRoutes(request,url,cfg) ?? miss();
@@ -252,7 +261,15 @@ export default {
   async fetch(request:Request,env:Env):Promise<Response> {
     const url=new URL(request.url), path=url.pathname;
     if (env.CAL_DB || env.CAL_ENABLED==='1') {
-      if (path.startsWith('/.well-known/')) return miss();
+      if (path.startsWith('/.well-known/')) {
+        // Android App Links / Apple Universal Links verification files must be
+        // served as static assets in Cal mode; anything else stays a JSON 404.
+        if (WELL_KNOWN.has(path)) {
+          const asset = await env.ASSETS.fetch(request);
+          if (asset.ok) return asset;
+        }
+        return miss();
+      }
       if (path==='/api' || path.startsWith('/api/')) {
         let r:Response;
         try {
@@ -269,6 +286,14 @@ export default {
       }
     } else {
       // Separate journal-only distribution, no change to its intake surface.
+      // Same JSON 404 / 405-with-Allow contract as Cal mode; unknown /api/*
+      // must not fall through to the SPA shell.
+      if(path==='/api' || path.startsWith('/api/')) {
+        const allow = journalMethods.find(([pattern])=>pattern.test(path))?.[1];
+        if (!allow) return miss();
+        if (request.method === 'OPTIONS') return new Response(null,{status:204,headers:{Allow:allow}});
+        if (!allow.split(', ').includes(request.method)) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allow}});
+      }
       if(path==='/api/feedback') return handleFeedback(request,env);
       if(path==='/api/intake-webhook') return handleIntakeWebhook(request,env);
       if(path==='/api/intake') return handleIntake(request,env);
