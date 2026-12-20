@@ -1,6 +1,11 @@
 /**
  * Cal.com multi-tenant booking APIs for Cloudflare Worker + D1.
  * Port of server/cal-routes.ts — same business rules as Zo cal host.
+ *
+ * Credential containment: webhook secrets are per-owner (nl_cal_connections
+ * for OAuth-connected notaries) and are never returned by any endpoint. The
+ * old shared platform secret is only honored for unmigrated users when
+ * CAL_LEGACY_WEBHOOK_ENABLED === '1'.
  */
 import { verifyCalHmac } from "./cal-crypto";
 
@@ -8,6 +13,8 @@ export type CalEnv = {
   CAL_DB: D1Database;
   CAL_WEBHOOK_SECRET?: string;
   CAL_ENABLED?: string;
+  /** Old shared-secret webhook verification — opt-in only, for unmigrated users. */
+  CAL_LEGACY_WEBHOOK_ENABLED?: string;
 };
 
 export type ZoUser = { id: string; name: string; email: string };
@@ -47,6 +54,7 @@ function json(data: unknown, init: ResponseInit = {}) {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      "Cache-Control": "no-store",
       ...corsHeaders(),
       ...(init.headers as Record<string, string> | undefined),
     },
@@ -154,6 +162,10 @@ function getPlatformWebhookSecret(env: CalEnv): string {
   return env.CAL_WEBHOOK_SECRET?.trim() || "";
 }
 
+function legacyWebhookEnabled(env: CalEnv): boolean {
+  return env.CAL_LEGACY_WEBHOOK_ENABLED === "1";
+}
+
 export function requestOrigin(request: Request, url: URL): string {
   const proto =
     request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ||
@@ -182,21 +194,76 @@ function extractOrganizerUsername(
   return null;
 }
 
-async function findUserTokenByCalUsername(
+type CalOwner = {
+  token: string;
+  userId: string;
+  /** null => no nl_cal_connections row (unmigrated manual user). */
+  connUsername: string | null;
+  connSecret: string | null;
+};
+
+/**
+ * Resolve the notary owning a Cal organizer username, with its per-owner
+ * webhook credential from nl_cal_connections (validates the current owner:
+ * the connection row must belong to the matched user AND carry that username).
+ */
+async function findOwnerByCalUsername(
   env: CalEnv,
   username: string,
-): Promise<string | null> {
+): Promise<CalOwner | null> {
   const uname = username.toLowerCase();
   const row = await env.CAL_DB.prepare(
-    `SELECT token FROM users
-     WHERE lower(cal_username) = ?
-        OR lower(cal_booking_url) LIKE ?
-        OR lower(slug) = ?
+    `SELECT u.token AS token, u.id AS user_id,
+            c.username AS conn_username, c.webhook_secret AS conn_secret
+     FROM users u
+     LEFT JOIN nl_cal_connections c ON c.user_id = u.id
+     WHERE lower(u.cal_username) = ?
+        OR lower(u.slug) = ?
+        OR lower(u.cal_booking_url) LIKE ?
      LIMIT 1`,
   )
-    .bind(uname, `%cal.com/${uname}%`, uname)
-    .first<{ token: string }>();
-  return row?.token ?? null;
+    .bind(uname, uname, `%cal.com/${uname}%`)
+    .first<{
+      token: string;
+      user_id: string;
+      conn_username: string | null;
+      conn_secret: string | null;
+    }>();
+  if (!row) return null;
+  return {
+    token: row.token,
+    userId: row.user_id,
+    connUsername: row.conn_username,
+    connSecret: row.conn_secret,
+  };
+}
+
+/**
+ * Pick the verification secret for a payload routed to an owner.
+ * Migrated (OAuth-connected) owners verify ONLY against their per-owner
+ * nl_cal_connections secret, and only when the connection's stored username
+ * matches the organizer username (current owner) — never the old shared secret.
+ * Unmigrated owners may use the legacy shared secret only when
+ * CAL_LEGACY_WEBHOOK_ENABLED='1'. Returns null when the request must be rejected.
+ */
+function ownerVerificationSecret(
+  owner: CalOwner,
+  organizerUsername: string,
+  env: CalEnv,
+): string | null {
+  if (owner.connUsername !== null) {
+    if (
+      owner.connUsername.trim().toLowerCase() !==
+      organizerUsername.toLowerCase()
+    ) {
+      return null;
+    }
+    return owner.connSecret || null;
+  }
+  if (legacyWebhookEnabled(env)) {
+    return getPlatformWebhookSecret(env) || null;
+  }
+  return null;
 }
 
 function extractAttendee(payload: Record<string, unknown>) {
@@ -367,19 +434,18 @@ export async function handleCalRoutes(
     }
   }
 
+  // GET /api/cal/platform — public metadata only; secrets are per-owner and
+  // never published (each connected notary has their own webhook credential).
   if (path === "/api/cal/platform" && request.method === "GET") {
     const origin = requestOrigin(request, url);
     const webhookPath = "/api/cal/webhook";
-    const reqToken = getNotaryToken(request, url);
-    const reqUser = reqToken ? await validateToken(env, reqToken) : null;
-    const platformSecret = reqUser ? getPlatformWebhookSecret(env) : null;
     return json(
       {
         webhookPath,
         webhookUrl: `${origin}${webhookPath}`,
-        webhookSecret: platformSecret || null,
+        webhookSecret: null,
         instructions:
-          "Paste webhook URL + secret into each notary's own Cal account. Routing uses organizer.username.",
+          "Connect your own Cal.com account in Settings (OAuth configures a per-account webhook automatically) or link your Cal username manually. Routing uses organizer.username.",
       },
       { headers },
     );
@@ -450,6 +516,24 @@ export async function handleCalRoutes(
       body = (await request.json()) as typeof body;
     } catch {
       return json({ error: "Invalid JSON" }, { status: 400, headers });
+    }
+
+    // OAuth-linked owners manage their Cal link through the OAuth connection;
+    // block manual overwrites of the linked username (including clearing it).
+    const connRow = await env.CAL_DB.prepare(
+      `SELECT user_id FROM nl_cal_connections WHERE user_id = ?`,
+    )
+      .bind(user.id)
+      .first<{ user_id: string }>();
+    const linked = !!connRow;
+    if (linked && body.calBookingUrl !== undefined) {
+      return json(
+        {
+          error:
+            "Your Cal link is managed by the connected Cal.com account. Disconnect Cal.com in Settings to change it manually.",
+        },
+        { status: 409, headers },
+      );
     }
 
     const updates: string[] = [];
@@ -541,17 +625,19 @@ export async function handleCalRoutes(
       .run();
 
     const row = await env.CAL_DB.prepare(
-      `SELECT slug, cal_booking_url, cal_webhook_secret, display_name, name, cal_username
-       FROM users WHERE token = ?`,
+      `SELECT u.slug, u.cal_booking_url, u.cal_username, u.display_name, u.name,
+              c.user_id IS NOT NULL AS linked
+       FROM users u LEFT JOIN nl_cal_connections c ON c.user_id = u.id
+       WHERE u.token = ?`,
     )
       .bind(token)
       .first<{
         slug: string | null;
         cal_booking_url: string | null;
-        cal_webhook_secret: string | null;
+        cal_username: string | null;
         display_name: string | null;
         name: string;
-        cal_username: string | null;
+        linked: number;
       }>();
 
     return json(
@@ -561,11 +647,9 @@ export async function handleCalRoutes(
         calBookingUrl: row?.cal_booking_url,
         calUsername: row?.cal_username,
         displayName: row?.display_name || row?.name,
-        hasWebhookSecret: true,
+        linked: !!row?.linked,
+        hasWebhookSecret: !!row?.linked,
         webhookPath: `/api/cal/webhook`,
-        webhookUrlHint:
-          "Same URL + secret for every notary. Cal routes by your unique Cal username.",
-        platformWebhookSecret: getPlatformWebhookSecret(env),
       },
       { headers },
     );
@@ -578,30 +662,32 @@ export async function handleCalRoutes(
       return json({ error: "Unauthorized" }, { status: 401, headers });
     }
     const row = await env.CAL_DB.prepare(
-      `SELECT slug, cal_booking_url, cal_webhook_secret, display_name, name, cal_username
-       FROM users WHERE token = ?`,
+      `SELECT u.slug, u.cal_booking_url, u.cal_username, u.display_name, u.name,
+              c.user_id IS NOT NULL AS linked
+       FROM users u LEFT JOIN nl_cal_connections c ON c.user_id = u.id
+       WHERE u.token = ?`,
     )
       .bind(token)
       .first<{
         slug: string | null;
         cal_booking_url: string | null;
-        cal_webhook_secret: string | null;
+        cal_username: string | null;
         display_name: string | null;
         name: string;
-        cal_username: string | null;
+        linked: number;
       }>();
-    const platformSecret = getPlatformWebhookSecret(env);
+    const linked = !!row?.linked;
     return json(
       {
         slug: row?.slug,
         calBookingUrl: row?.cal_booking_url,
         calUsername: row?.cal_username,
         displayName: row?.display_name || row?.name,
-        hasWebhookSecret: true,
+        linked,
+        hasWebhookSecret: linked,
         webhookPath: `/api/cal/webhook`,
-        platformWebhookSecret: platformSecret,
         webhookInstructions:
-          "In Cal → Settings → Developer → Webhooks: paste the shared URL and shared secret. Every notary uses the same pair. Bookings land only on the notary whose Cal username matches (Cal usernames are unique).",
+          "Connect Cal.com in Settings (per-account webhook is configured automatically) or link your Cal username manually — routing uses organizer.username.",
       },
       { headers },
     );
@@ -632,6 +718,7 @@ export async function handleCalRoutes(
         ? envelope
         : {})) as Record<string, unknown>;
 
+    // Harmless ping — 200 before signature gate so connectivity checks pass.
     const calUid = String(payload.uid || "").trim();
     const organizerUser = extractOrganizerUsername(payload);
     const isPingLike =
@@ -652,13 +739,6 @@ export async function handleCalRoutes(
       );
     }
 
-    const sig = request.headers.get("x-cal-signature-256");
-    const platformSecret = getPlatformWebhookSecret(env);
-    const sigOk = await verifyCalHmac(rawBody, sig, platformSecret);
-    if (!sigOk) {
-      return json({ error: "Invalid signature" }, { status: 401, headers });
-    }
-
     if (!organizerUser) {
       return json(
         {
@@ -668,19 +748,33 @@ export async function handleCalRoutes(
         { status: 400, headers },
       );
     }
-    const userToken = await findUserTokenByCalUsername(env, organizerUser);
-    if (!userToken) {
+
+    const owner = await findOwnerByCalUsername(env, organizerUser);
+    if (!owner) {
       return json(
         {
-          error: `No notary linked to Cal username "${organizerUser}". In Notary-log Settings, paste that exact Cal username and Save.`,
+          error: `No notary linked to Cal username "${organizerUser}". In Notary-log Settings, connect Cal.com or link that exact Cal username and Save.`,
           organizerUsername: organizerUser,
         },
         { status: 404, headers },
       );
     }
+
+    // Per-owner verification: connected notaries use their nl_cal_connections
+    // secret; unmigrated users only ever use the shared secret when
+    // CAL_LEGACY_WEBHOOK_ENABLED='1'. Never the shared secret on a migrated row.
+    const secret = ownerVerificationSecret(owner, organizerUser, env);
+    const sig = request.headers.get("x-cal-signature-256");
+    const sigOk = secret
+      ? await verifyCalHmac(rawBody, sig, secret)
+      : false;
+    if (!sigOk) {
+      return json({ error: "Invalid signature" }, { status: 401, headers });
+    }
+
     const result = await upsertBookingFromPayload(
       env,
-      userToken,
+      owner.token,
       trigger,
       payload,
       rawBody,
@@ -709,23 +803,35 @@ export async function handleCalRoutes(
     if (!user) {
       return json({ error: "Not found" }, { status: 404, headers });
     }
-    const row = await env.CAL_DB.prepare(
-      `SELECT cal_webhook_secret FROM users WHERE token = ?`,
-    )
-      .bind(token)
-      .first<{ cal_webhook_secret: string | null }>();
     const rawBody = await request.text();
     if (rawBody.length > 512_000) {
       return json({ error: "Payload too large" }, { status: 413, headers });
     }
+    // Per-owner secret when the owner has a connection row (never legacy on a
+    // migrated row); legacy shared secret only for unmigrated users when
+    // CAL_LEGACY_WEBHOOK_ENABLED='1'.
+    const connRow = await env.CAL_DB.prepare(
+      `SELECT c.username AS conn_username, c.webhook_secret AS conn_secret
+       FROM users u LEFT JOIN nl_cal_connections c ON c.user_id = u.id
+       WHERE u.token = ?`,
+    )
+      .bind(token)
+      .first<{
+        conn_username: string | null;
+        conn_secret: string | null;
+      }>();
+    const connUsername = connRow?.conn_username ?? null;
+    const connSecret = connRow?.conn_secret ?? null;
+    let secret: string | null;
+    if (connUsername !== null) {
+      secret = connSecret || null;
+    } else if (legacyWebhookEnabled(env)) {
+      secret = getPlatformWebhookSecret(env) || null;
+    } else {
+      secret = null;
+    }
     const sig = request.headers.get("x-cal-signature-256");
-    const platformSecret = getPlatformWebhookSecret(env);
-    const userSecret = row?.cal_webhook_secret || "";
-    const okSig =
-      (await verifyCalHmac(rawBody, sig, platformSecret)) ||
-      (userSecret
-        ? await verifyCalHmac(rawBody, sig, userSecret)
-        : false);
+    const okSig = secret ? await verifyCalHmac(rawBody, sig, secret) : false;
     if (!okSig) {
       return json({ error: "Invalid signature" }, { status: 401, headers });
     }
