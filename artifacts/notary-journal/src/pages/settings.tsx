@@ -50,7 +50,7 @@ import {
   type ZoBackupFile,
 } from '@/lib/zo-backup';
 import { JournalLayoutHelp } from '@/components/journal-layout-help';
-import { CalSetupPanel } from '@/components/cal-setup-panel';
+import { CalSetupPanel, seedCalSetupDefaultCollapsed, applySectionToggle } from '@/components/cal-setup-panel';
 import { FeedbackDialog } from '@/components/feedback-dialog';
 
 const settingsSchema = z.object({
@@ -180,17 +180,16 @@ export function Settings() {
   const [calLoaded, setCalLoaded] = useState(false);
   const calHost = isCalHostMode();
 
-  // Collapsible sections state — persisted to localStorage
+  // Collapsible sections state — persisted to localStorage.
+  // One-time migration: on a Cal host the Cal card defaults to collapsed on first visit.
   const [collapsedSections, setCollapsedSections] = React.useState<Set<string>>(() => {
     try {
-      const saved = localStorage.getItem('notary-settings-collapsed');
-      return saved ? new Set(JSON.parse(saved)) : new Set();
+      return new Set(seedCalSetupDefaultCollapsed(calHost));
     } catch { return new Set(); }
   });
   const toggleSection = (id: string) => {
     setCollapsedSections(prev => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id); else next.add(id);
+      const next = new Set(applySectionToggle([...prev], id));
       localStorage.setItem('notary-settings-collapsed', JSON.stringify([...next]));
       return next;
     });
@@ -1159,10 +1158,6 @@ export function Settings() {
         </Link>
       </div>
 
-      {calHost && (
-        <CalSetupPanel onTokenChange={setZoComputerToken} />
-      )}
-
       {/* ── Data & Integrity (top) ─────────────────────────────────────── */}
       <Card>
         <CardHeader>
@@ -1244,6 +1239,15 @@ export function Settings() {
         </CardContent>
         )}
       </Card>
+
+      {/* ── Cal scheduling setup (below Data & Integrity) ─────────────── */}
+      {calHost && (
+        <CalSetupPanel
+          onTokenChange={setZoComputerToken}
+          collapsed={collapsedSections.has('cal-setup')}
+          onToggleCollapse={() => toggleSection('cal-setup')}
+        />
+      )}
 
       {/* ── Backup & Restore (top) ─────────────────────────────────────── */}
       <Card>
