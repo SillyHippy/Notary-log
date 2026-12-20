@@ -1,3 +1,5 @@
+import { resolveNativeApiUrl } from '@/lib/nativePlatform';
+
 /** App base path from Vite (e.g. "" or "/notary"). */
 export function appBasePath(): string {
   return import.meta.env.BASE_URL.replace(/\/$/, '') || '';
@@ -41,7 +43,9 @@ export function isPublicAppPath(pathname?: string): boolean {
   );
 }
 
-/** Same-origin API path respecting base (e.g. /notary/api/intake behind reverse proxy). */
+/** Same-origin API path respecting base (e.g. /notary/api/intake behind reverse proxy).
+ *  In the Capacitor native shell `/api/*` is rewritten to the production API
+ *  origin (https://notarylog.net); on web/PWA the path is returned unchanged. */
 export function apiPath(path: string): string {
-  return appPath(path.startsWith('/') ? path : `/${path}`);
+  return resolveNativeApiUrl(appPath(path.startsWith('/') ? path : `/${path}`));
 }

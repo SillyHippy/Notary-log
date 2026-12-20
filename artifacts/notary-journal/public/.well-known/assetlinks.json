@@ -1,0 +1,24 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.notarylog.app",
+      "sha256_cert_fingerprints": [
+        "TBD_RELEASE_CERT_SHA256_FINGERPRINT__REPLACE_WITH_PLAY_APP_SIGNING_OR_RELEASE_KEYSTORE_CERT__NEVER_A_DEBUG_CERT"
+      ]
+    },
+    "relation_extensions": {
+      "delegate_permission/common.handle_all_urls": {
+        "dynamic_app_link_components": [
+          {
+            "/": "/api/cal/oauth/callback"
+          },
+          {
+            "/": "/api/gdrive/oauth/callback"
+          }
+        ]
+      }
+    }
+  }
+]

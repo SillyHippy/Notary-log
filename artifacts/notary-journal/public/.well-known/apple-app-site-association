@@ -1,0 +1,20 @@
+{
+  "comment": "Apple App Site Association placeholder for Notary Log (com.notarylog.app) — iOS is NOT built yet. DEPLOYMENT NOTE: this file is only a source template in the repo; Apple fetches it from the PRODUCTION domain root at https://notarylog.net/.well-known/apple-app-site-association, served exactly as-is, application/json, HTTPS, no redirects, no auth. A Vite build copies public/.well-known/* into dist/public/.well-known/*; confirm the production host also serves it (Cloudflare/server route, TBD before iOS ships). Replace TEAMID with the real 10-character Apple Developer Team ID and set the real iOS bundle id/app id before Apple will match anything. Cap callback paths only — serving the whole site as applinks would hijack ordinary notarylog.net links on installed devices.",
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["TEAMID.com.notarylog.app"],
+        "components": [
+          {
+            "/": "/api/cal/oauth/callback",
+            "comment": "Cal.com OAuth HTTPS return URL (same path as the Android App Link and the server route GET /api/cal/oauth/callback in server/cal-oauth.ts). Delivered to the app as a Universal Link / appUrlOpen event and routed by src/lib/nativePlatform.ts + src/main.tsx to the settings screen."
+          },
+          {
+            "/": "/api/gdrive/oauth/callback",
+            "comment": "Google Drive GIS return bounce for native builds. Route is a placeholder on the server side — confirm the final path before iOS ships (mirror any change in assetlinks.json, nativePlatform.ts and the Android intent-filter)."
+          }
+        ]
+      }
+    ]
+  }
+}
