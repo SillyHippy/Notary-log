@@ -530,6 +530,16 @@ That's it. No webhook configuration needed — the form handles both email and i
 
 ---
 
+## Mobile Apps (Android & iOS)
+
+Everything is compiled and ready for mobile. The app ships as a signed Android APK today and is prepared for Google Play and for an Apple app.
+
+- **Install the Android app:** download the signed release APK from [GitHub Releases](https://github.com/SillyHippy/Notary-log/releases).
+- **Compile it yourself:** anyone can — the complete mobile project (Capacitor) is in this repository. Clone it, install dependencies, and build the Android app with the standard Capacitor/Android toolchain.
+- **Apple & Google Play:** the project is ready for both stores. An iOS build additionally requires a Mac with Xcode and an Apple Developer account.
+
+---
+
 ## Troubleshooting
 
 ### "Page not found" or blank white screen after deploy
