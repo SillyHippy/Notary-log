@@ -2,6 +2,7 @@ import { handleCalOAuthRoutes } from './cal-oauth';
 export interface Env {
   CAL_LEGACY_WEBHOOK_ENABLED?: string;
   CAL_OAUTH_ENABLED?: string;
+  CAL_OAUTH_PROXY_HOST?: string;
   CAL_OAUTH_REDIRECT_URI?: string;
   CAL_OAUTH_CLIENT_ID?: string;
   CAL_OAUTH_CLIENT_SECRET?: string;
@@ -248,6 +249,27 @@ async function dispatch(request:Request, url:URL, env:Env, db:D1Database) {
   if (path === '/api/health') return handleCalHealth(cal);
   if (path === '/api/bootstrap') return handleCalBootstrap(cal);
   if (path === '/api/feedback') return handleFeedback(request,env);
+  if (path.startsWith('/api/cal/oauth/') && env.CAL_OAUTH_PROXY_HOST) {
+    // Zo Computer proxy: route the OAuth flow through the approved Zo host until
+    // Cal.com approves the notarylog.net client for all users. Joe-ordered stopgap.
+    const upstream = env.CAL_OAUTH_PROXY_HOST.replace(/\/$/, '');
+    const target = upstream + url.pathname + url.search;
+    const headers = new Headers(request.headers);
+    headers.set('x-forwarded-host', url.host);
+    headers.set('x-notarylog-origin', url.origin);
+    headers.set('x-forwarded-proto', 'https');
+    const init: RequestInit = { method: request.method, headers, redirect: 'manual' };
+    if (!['GET','HEAD'].includes(request.method)) {
+      const body = await request.arrayBuffer();
+      if (body.byteLength > 0) init.body = body;
+    }
+    const upstreamRes = await fetch(target, init);
+    const res = new Response(upstreamRes.body, upstreamRes);
+    res.headers.set('access-control-allow-origin', '*');
+    res.headers.set('access-control-allow-headers', 'Content-Type, Authorization, X-Notary-Token');
+    res.headers.set('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    return res;
+  }
   if (path.startsWith('/api/cal/oauth/')) {
     const cfg = {CAL_DB:db, CAL_OAUTH_ENABLED:env.CAL_OAUTH_ENABLED, CAL_WEBHOOK_SECRET:env.CAL_WEBHOOK_SECRET,
       CAL_LEGACY_WEBHOOK_ENABLED:env.CAL_LEGACY_WEBHOOK_ENABLED,

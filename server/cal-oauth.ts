@@ -17,6 +17,10 @@ import { mkdir } from "node:fs/promises";
 export type ZoUser = { id: string; name: string; email: string };
 
 function requestOrigin(request: Request, url: URL): string {
+  // Cloudflare's edge strips client x-forwarded-host, so the notarylog.net
+  // Worker proxy sends the original origin in a custom header it preserves.
+  const explicit = request.headers.get("x-notarylog-origin")?.trim();
+  if (explicit) return explicit;
   const proto =
     request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ||
     url.protocol.replace(":", "");

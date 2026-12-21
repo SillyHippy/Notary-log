@@ -239,6 +239,9 @@ function verifyCalHmac(
 
 /** Prefer HTTPS behind Zo reverse proxy (x-forwarded-* often missing). */
 export function requestOrigin(request: Request, url: URL): string {
+  // notarylog.net Worker proxy origin (CF edge strips x-forwarded-host).
+  const explicit = request.headers.get("x-notarylog-origin")?.trim();
+  if (explicit) return explicit;
   const proto =
     request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ||
     url.protocol.replace(":", "");
