@@ -394,4 +394,33 @@ describe("cal-oauth blockers", () => {
     expect(q.get("cal")).toBe("oauth_error");
     expect(q.get("error")).toBe("invalid_state");
   });
+
+  test("(e) Cal landing directly on the Zo callback still returns the user to the starting origin", async () => {
+    // Start through the notarylog.net proxy: the proxy header carries the
+    // public origin, which is bound into the signed state.
+    const req = new Request("http://localhost/api/cal/oauth/start", {
+      headers: {
+        "X-Notary-Token": tokenB,
+        "x-notarylog-origin": "https://notarylog.net",
+      },
+    });
+    const res = await handleCalOAuthRoutes(req, new URL(req.url), db);
+    expect(res?.status).toBe(200);
+    const body = (await res!.json()) as { state: string };
+    expect(body.state).toBeTruthy();
+
+    // Cal redirects the browser DIRECTLY to the approved Zo callback host —
+    // no proxy headers on this request at all.
+    const u = `https://notary-log-cal-sillyhippy.zocomputer.io/api/cal/oauth/callback?code=${encodeURIComponent(
+      "code-origin-e",
+    )}&state=${encodeURIComponent(body.state)}`;
+    const cbRes = await handleCalOAuthRoutes(new Request(u), new URL(u), db);
+    if (!cbRes) throw new Error("callback returned null");
+    const loc = cbRes.headers.get("location") || "";
+    expect(loc).toBeTruthy();
+    // The user must land back on the public origin, never on the Zo host.
+    expect(loc.startsWith("https://notarylog.net/settings")).toBe(true);
+    const q = new URL(loc).searchParams;
+    expect(q.get("cal")).toBe("connected");
+  });
 });

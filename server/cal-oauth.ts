@@ -421,12 +421,19 @@ export function resolveOAuthState(
   return { userToken: row.user_token, source: "db", replay: false };
 }
 
+/** Origin bound into the signed state (pure verification; never consumes). */
+function stateOriginOf(state: string, env: OAuthEnv): string {
+  const signed = verifySignedState(state, env);
+  return signed?.origin || "";
+}
+
 function settingsRedirect(
   request: Request,
   url: URL,
   query: Record<string, string>,
+  originOverride?: string,
 ): Response {
-  const origin = requestOrigin(request, url);
+  const origin = originOverride?.trim() || requestOrigin(request, url);
   const q = new URLSearchParams(query);
   // SPA Settings route
   const loc = `${origin}/settings?${q.toString()}`;
@@ -1210,11 +1217,15 @@ export async function handleCalOAuthRoutes(
 
   // GET /api/cal/oauth/callback
   if (path === "/api/cal/oauth/callback" && request.method === "GET") {
+    const state = url.searchParams.get("state") || "";
+    const stateOrigin = state ? stateOriginOf(state, env) : "";
+    const redirect = (q: Record<string, string>) =>
+      settingsRedirect(request, url, q, stateOrigin || undefined);
     const err = url.searchParams.get("error");
     const errDesc = url.searchParams.get("error_description");
     if (err) {
       console.warn(`OAuth callback error from Cal: ${err} ${errDesc || ""}`);
-      return settingsRedirect(request, url, {
+      return redirect({
         cal: "oauth_error",
         error: err,
         ...(errDesc ? { error_description: errDesc } : {}),
@@ -1222,13 +1233,12 @@ export async function handleCalOAuthRoutes(
     }
 
     const code = url.searchParams.get("code") || "";
-    const state = url.searchParams.get("state") || "";
     console.log(
       `OAuth callback hit code=${code ? "yes" : "no"} stateLen=${state.length} statePrefix=${state.slice(0, 24)}`,
     );
 
     if (!code || !state) {
-      return settingsRedirect(request, url, {
+      return redirect({
         cal: "oauth_error",
         error: "missing_code_or_state",
       });
@@ -1239,7 +1249,7 @@ export async function handleCalOAuthRoutes(
       console.warn(
         `OAuth invalid_state stateLen=${state.length} hasDot=${state.includes(".")}`,
       );
-      return settingsRedirect(request, url, {
+      return redirect({
         cal: "oauth_error",
         error: "invalid_state",
         error_description:
@@ -1263,14 +1273,14 @@ export async function handleCalOAuthRoutes(
         : null;
       if (row?.cal_oauth_access_token_enc) {
         console.log("OAuth replay after success — redirect connected");
-        return settingsRedirect(request, url, {
+        return redirect({
           cal: "connected",
           ...(row.cal_username ? { username: row.cal_username } : {}),
         });
       }
       // Not connected (or unknown user): reject — a replayed state must
       // never be able to bind a fresh Cal connect onto any account.
-      return settingsRedirect(request, url, {
+      return redirect({
         cal: "oauth_error",
         error: "state_already_used",
         error_description:
@@ -1279,7 +1289,7 @@ export async function handleCalOAuthRoutes(
     }
 
     if (!validateToken(db, resolved.userToken)) {
-      return settingsRedirect(request, url, {
+      return redirect({
         cal: "oauth_error",
         error: "invalid_user",
         error_description: "Account token no longer valid. Open Settings and try again.",
@@ -1311,7 +1321,7 @@ export async function handleCalOAuthRoutes(
       // Auto-register shared platform webhook when possible
       let webhookId: string | null = null;
       try {
-        const origin = requestOrigin(request, url);
+        const origin = stateOrigin || requestOrigin(request, url);
         const webhookUrl = `${origin}/api/cal/webhook`;
         const secret = await getPlatformWebhookSecret();
         if (secret) {
@@ -1333,7 +1343,7 @@ export async function handleCalOAuthRoutes(
         `OAuth connected source=${resolved.source} user=${profile.username || "?"} webhook=${webhookId || "none"} reclaimed=${profile.reclaimed}`,
       );
 
-      return settingsRedirect(request, url, {
+      return redirect({
         cal: "connected",
         ...(profile.username ? { username: profile.username } : {}),
         ...(webhookId ? { webhook: "auto" } : { webhook: "pending" }),
@@ -1354,12 +1364,12 @@ export async function handleCalOAuthRoutes(
         row?.cal_oauth_access_token_enc &&
         /invalid_grant|already|used/i.test(msg)
       ) {
-        return settingsRedirect(request, url, {
+        return redirect({
           cal: "connected",
           ...(row.cal_username ? { username: row.cal_username } : {}),
         });
       }
-      return settingsRedirect(request, url, {
+      return redirect({
         cal: "oauth_error",
         error: "exchange_failed",
         error_description: msg.slice(0, 200),
