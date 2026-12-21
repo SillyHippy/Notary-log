@@ -214,6 +214,30 @@ describe("status, auth, config and origin", () => {
     expect(crossOriginHeader.status).toBe(403);
   });
 
+  test("Cal.com redirect origin is accepted on the callback (top-level navigation)", async () => {
+    const { d1 } = makeDb();
+    const env = makeEnv(d1);
+
+    // Cal.com's redirect sends its own Origin; the callback must reach the
+    // handler (invalid state -> settings error redirect), never the 403 gate.
+    const calOrigin = await route(env, "/api/cal/oauth/callback?state=deadbeef&code=x", {
+      headers: { Origin: "https://app.cal.com" },
+    });
+    expect(calOrigin.status).toBe(302);
+    expect(calOrigin.headers.get("location") || "").toContain("/settings");
+
+    // No Origin header at all (some browsers on top-level GET navigations).
+    const noOrigin = await route(env, "/api/cal/oauth/callback?state=deadbeef&code=x", {});
+    expect(noOrigin.status).toBe(302);
+
+    // The gate still protects every other OAuth route from foreign origins.
+    const stillBlocked = await route(env, "/api/cal/oauth/status", {
+      token: TOKEN_A,
+      headers: { Origin: "https://app.cal.com" },
+    });
+    expect(stillBlocked.status).toBe(403);
+  });
+
   test("native WebView origins are allowed (Android + iOS)", async () => {
     const { d1 } = makeDb();
     const env = makeEnv(d1);

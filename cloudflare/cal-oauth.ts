@@ -1602,6 +1602,18 @@ export async function handleCalOAuthRoutes(
     return errorJson(404, "not_found", "Not found");
   }
 
+  // The callback is a top-level browser navigation produced by Cal.com's
+  // redirect (Origin: https://app.cal.com, or none). It must be handled
+  // before the origin allowlist: its own protections are the signed one-use
+  // state (user-bound, TTL) plus PKCE. The gate protects the token-
+  // authenticated API routes below.
+  if (path === "/api/cal/oauth/callback") {
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    const res = await handleCallback(env, cfg, request, url);
+    res.headers.append("Set-Cookie", clearNonceCookie());
+    return res;
+  }
+
   if (!requestOriginAllowed(request, url, cfg)) {
     return errorJson(403, "invalid_origin", "Request origin not allowed");
   }
@@ -1620,13 +1632,6 @@ export async function handleCalOAuthRoutes(
     const user = await authenticate(env, request);
     if (!user) return errorJson(401, "unauthorized", "Unauthorized");
     return handleStart(env, cfg, user, url);
-  }
-
-  if (path === "/api/cal/oauth/callback") {
-    if (method !== "GET") return methodNotAllowed("GET");
-    const res = await handleCallback(env, cfg, request, url);
-    res.headers.append("Set-Cookie", clearNonceCookie());
-    return res;
   }
 
   if (path === "/api/cal/oauth/sync") {
