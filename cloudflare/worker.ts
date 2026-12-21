@@ -1,5 +1,6 @@
 import { handleCalOAuthRoutes } from './cal-oauth';
 export interface Env {
+  MAINTENANCE_MODE?: string;
   CAL_LEGACY_WEBHOOK_ENABLED?: string;
   CAL_OAUTH_ENABLED?: string;
   CAL_OAUTH_PROXY_HOST?: string;
@@ -279,9 +280,48 @@ async function dispatch(request:Request, url:URL, env:Env, db:D1Database) {
   }
   return await handleCalRoutes(request,url,cal) ?? miss();
 }
+// Maintenance banner page (served for all app routes while MAINTENANCE_MODE=1).
+// APIs and App Link verification files stay up so the flag flips back with one deploy.
+const MAINTENANCE_HTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notary-Log — Down for Maintenance</title>
+<style>
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+    background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}
+  .card{max-width:520px;width:100%;background:#1e293b;border-radius:12px;padding:40px 32px;text-align:center;
+    border:1px solid #334155}
+  h1{font-size:1.5rem;margin:0 0 12px;color:#f8fafc}
+  p{font-size:1rem;line-height:1.6;margin:0 0 10px;color:#cbd5e1}
+  .note{font-size:.85rem;color:#94a3b8;margin-top:18px}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#f59e0b;margin-right:8px;
+    animation:pulse 1.5s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+</style></head>
+<body><div class="card">
+  <h1><span class="dot"></span>Notary-Log is down for maintenance</h1>
+  <p>The site is temporarily unavailable while we complete scheduled maintenance.</p>
+  <p>We'll be back online shortly.</p>
+  <p class="note">Your journal data is safe — it is stored on your own device and is not affected.</p>
+  <p class="note">Questions? <a href="mailto:joe@notarylog.net" style="color:#60a5fa">joe@notarylog.net</a></p>
+</div></body></html>`;
+function maintenanceResponse(): Response {
+  return new Response(MAINTENANCE_HTML, {
+    status: 503,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Retry-After': '3600',
+    },
+  });
+}
 export default {
   async fetch(request:Request,env:Env):Promise<Response> {
     const url=new URL(request.url), path=url.pathname;
+    if (env.MAINTENANCE_MODE === '1' && request.method === 'GET' &&
+        path !== '/api' && !path.startsWith('/api/') && !path.startsWith('/.well-known/')) {
+      return maintenanceResponse();
+    }
     if (env.CAL_DB || env.CAL_ENABLED==='1') {
       if (path.startsWith('/.well-known/')) {
         // Android App Links / Apple Universal Links verification files must be

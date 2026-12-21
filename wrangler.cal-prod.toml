@@ -15,9 +15,12 @@ database_id = "79a3730c-a6ba-443e-842b-8e54f192e1f3"
 directory = "artifacts/notary-journal/dist/public"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*", "/.well-known/*"]
+# Worker runs first on every route so the maintenance banner can gate the SPA;
+# the worker falls through to assets for all normal traffic.
+run_worker_first = true
 
 [vars]
+MAINTENANCE_MODE = "1"
 CAL_ENABLED = "1"
 # Default safe mode: enable new authorizations only after provider and callback verification.
 CAL_OAUTH_ENABLED = "1"
