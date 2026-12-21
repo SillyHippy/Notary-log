@@ -115,7 +115,6 @@ type StartResult = {
   cookieHeader: string;
   cookiePair: string;
   nonce: string;
-  verifier: string;
 };
 
 async function startFlow(env: OAuthEnv): Promise<StartResult> {
@@ -124,11 +123,10 @@ async function startFlow(env: OAuthEnv): Promise<StartResult> {
   const cookieHeader = res.headers.get("set-cookie") || "";
   expect(cookieHeader).toContain("nl_oauth_nonce=");
   const cookiePair = cookieHeader.split(";")[0];
-  const value = cookiePair.slice("nl_oauth_nonce=".length);
-  const [nonce, verifier] = value.split(".");
+  const nonce = cookiePair.slice("nl_oauth_nonce=".length);
   const body = (await res.json()) as { authorizeUrl: string };
   const state = new URL(body.authorizeUrl).searchParams.get("state") || "";
-  return { state, authorizeUrl: body.authorizeUrl, cookieHeader, cookiePair, nonce, verifier };
+  return { state, authorizeUrl: body.authorizeUrl, cookieHeader, cookiePair, nonce };
 }
 
 beforeEach(() => {
@@ -149,7 +147,7 @@ describe("browser-bound OAuth state nonce", () => {
     expect(flow.cookieHeader).toContain("Secure");
     expect(flow.cookieHeader).toContain("SameSite=Lax");
     expect(flow.nonce.length).toBeGreaterThanOrEqual(32);
-    expect(flow.verifier.length).toBeGreaterThanOrEqual(43);
+    expect(flow.nonce).toMatch(/^[0-9a-f]+$/);
 
     const row = sqlite
       .query("SELECT nonce_hash, code_challenge FROM nl_cal_states WHERE state = ?")
@@ -157,28 +155,16 @@ describe("browser-bound OAuth state nonce", () => {
     expect(row.nonce_hash).toBeTruthy();
     expect(row.nonce_hash).not.toContain(flow.nonce);
     expect(row.nonce_hash!.length).toBe(64);
-    expect(row.code_challenge).toBeTruthy();
-    expect(row.code_challenge).not.toBe(flow.verifier);
-
-    // Challenge is S256(verifier).
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(flow.verifier));
-    const expected = Buffer.from(new Uint8Array(digest)).toString("base64url");
-    expect(row.code_challenge).toBe(expected);
+    expect(row.code_challenge).toBeNull();
   });
 
-  test("start authorize URL carries PKCE code_challenge (S256) matching the stored challenge", async () => {
-    const { d1, sqlite } = makeDb();
+  test("start authorize URL carries NO PKCE params (Cal client has PKCE disabled — regression guard)", async () => {
+    const { d1 } = makeDb();
     const env = makeEnv(d1);
     const flow = await startFlow(env);
     const u = new URL(flow.authorizeUrl);
-    expect(u.searchParams.get("code_challenge_method")).toBe("S256");
-    const challenge = u.searchParams.get("code_challenge");
-    expect(challenge).toBeTruthy();
-    expect(challenge).not.toBe(flow.verifier);
-    const row = sqlite
-      .query("SELECT code_challenge FROM nl_cal_states WHERE state = ?")
-      .get(flow.state) as { code_challenge: string };
-    expect(challenge).toBe(row.code_challenge);
+    expect(u.searchParams.get("code_challenge")).toBeNull();
+    expect(u.searchParams.get("code_challenge_method")).toBeNull();
   });
 
   test("(a) callback without nonce cookie is 400 JSON and consumes the state", async () => {
@@ -207,7 +193,7 @@ describe("browser-bound OAuth state nonce", () => {
 
     const wrongNonce = "f".repeat(64);
     const res = await route(env, `/api/cal/oauth/callback?code=auth-code-1&state=${encodeURIComponent(flow.state)}`, {
-      headers: { Cookie: `nl_oauth_nonce=${wrongNonce}.${flow.verifier}` },
+      headers: { Cookie: `nl_oauth_nonce=${wrongNonce}` },
     });
     expect(res.status).toBe(400);
     const body = (await res.json()) as { code: string };
@@ -234,20 +220,19 @@ describe("browser-bound OAuth state nonce", () => {
     expect(fetchCalls.length).toBe(0);
   });
 
-  test("tampered code_verifier in the cookie (valid nonce, wrong challenge) is rejected", async () => {
+  test("cookie value that is not a bare 64-hex nonce (extra segments) is rejected", async () => {
     const { d1 } = makeDb();
     const env = makeEnv(d1);
     const flow = await startFlow(env);
-    const tampered = "A".repeat(43);
     const res = await route(env, `/api/cal/oauth/callback?code=auth-code-1&state=${encodeURIComponent(flow.state)}`, {
-      headers: { Cookie: `nl_oauth_nonce=${flow.nonce}.${tampered}` },
+      headers: { Cookie: `nl_oauth_nonce=${flow.nonce}.tampered-extra` },
     });
     expect(res.status).toBe(400);
     expect(((await res.json()) as { code: string }).code).toBe("invalid_nonce");
     expect(fetchCalls.length).toBe(0);
   });
 
-  test("(d) happy path with matching cookie + PKCE completes flow and sends code_verifier", async () => {
+  test("(d) happy path with matching nonce cookie completes flow and sends NO code_verifier", async () => {
     const { d1, sqlite } = makeDb();
     const env = makeEnv(d1);
     const flow = await startFlow(env);
@@ -265,7 +250,7 @@ describe("browser-bound OAuth state nonce", () => {
     expect(tokenCall).toBeTruthy();
     const sent = JSON.parse(tokenCall!.body) as Record<string, string>;
     expect(sent.grant_type).toBe("authorization_code");
-    expect(sent.code_verifier).toBe(flow.verifier);
+    expect(sent.code_verifier).toBeUndefined();
 
     const conn = sqlite.query("SELECT username, provider_id FROM nl_cal_connections WHERE user_id = 'user_a'").get() as {
       username: string;

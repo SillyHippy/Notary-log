@@ -35,7 +35,6 @@ const RETURN_WEB = "web";
 const RETURN_NATIVE = "native";
 const NONCE_COOKIE = "nl_oauth_nonce";
 const NONCE_COOKIE_PATH = "/api/cal/oauth";
-const PKCE_METHOD = "S256";
 export const CAL_OAUTH_NATIVE_RETURN_URL = "notarylog://oauth/return";
 
 const RESERVED_SLUGS = new Set([
@@ -200,11 +199,6 @@ async function sha256Hex(input: string): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
-async function pkceChallenge(verifier: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", enc.encode(verifier));
-  return bytesToBase64Url(new Uint8Array(digest));
-}
-
 function safeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -249,30 +243,20 @@ async function ensureStateSchema(env: OAuthEnv): Promise<void> {
   await stateSchemaReady;
 }
 
-type BrowserBinding = {
-  ok: boolean;
-  codeVerifier: string | null;
-};
-
+// Cal.com's registered OAuth client has PKCE disabled: its token endpoint
+// REJECTS any request carrying code_verifier ("property code_verifier should
+// not exist", live-probed 2026-12-20). Browser binding therefore rests on the
+// HttpOnly nonce cookie alone (hash-checked at callback); the client secret
+// authenticates the app.
 async function verifyBrowserBinding(
   cookieValue: string | null,
   expectedNonceHash: string | null,
-  expectedChallenge: string | null,
-): Promise<BrowserBinding> {
-  const fail = { ok: false, codeVerifier: null } as const;
-  if (!cookieValue) return fail;
-  const dot = cookieValue.indexOf(".");
-  if (dot <= 0) return fail;
-  const nonce = cookieValue.slice(0, dot);
-  const verifier = cookieValue.slice(dot + 1);
-  if (!/^[0-9a-f]{64}$/.test(nonce)) return fail;
-  if (!/^[A-Za-z0-9_-]{43,128}$/.test(verifier)) return fail;
-  if (!expectedNonceHash || !expectedChallenge) return fail;
-  const nonceHash = await sha256Hex(nonce);
-  if (!safeEqual(nonceHash, expectedNonceHash)) return fail;
-  const challenge = await pkceChallenge(verifier);
-  if (!safeEqual(challenge, expectedChallenge)) return fail;
-  return { ok: true, codeVerifier: verifier };
+): Promise<boolean> {
+  if (!cookieValue) return false;
+  if (!/^[0-9a-f]{64}$/.test(cookieValue)) return false;
+  if (!expectedNonceHash) return false;
+  const nonceHash = await sha256Hex(cookieValue);
+  return safeEqual(nonceHash, expectedNonceHash);
 }
 
 function resolveConfig(env: OAuthEnv): ResolvedConfig {
@@ -1085,17 +1069,15 @@ async function handleStart(
     .bind(now)
     .run();
 
-  // Browser binding: high-entropy nonce + PKCE verifier live only in the
-  // HttpOnly cookie; the state row stores SHA-256(nonce) and S256(verifier).
-  // Native flows (Capacitor shell) cannot use the cookie: the WebView cookie
-  // jar is not shared with the system browser that completes the callback, so
-  // the verifier is stored server-side and the state row carries NULL
-  // nonce_hash to mark the native flow (still one-use + user-bound + TTL).
+  // Browser binding: the high-entropy nonce lives only in the HttpOnly
+  // cookie; the state row stores SHA-256(nonce). Native flows (Capacitor
+  // shell) cannot use the cookie: the WebView cookie jar is not shared with
+  // the system browser that completes the callback, so the state row carries
+  // NULL nonce_hash to mark the native flow (still one-use + user-bound +
+  // TTL). No PKCE: Cal's client rejects code_verifier at the token endpoint.
   const nativeFlow = returnTarget === RETURN_NATIVE;
   const nonce = randomHex(32);
   const nonceHash = await sha256Hex(nonce);
-  const codeVerifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-  const codeChallenge = await pkceChallenge(codeVerifier);
 
   const state = `${randomHex(24)}.${returnTarget}`;
   await env.CAL_DB.prepare(
@@ -1107,8 +1089,8 @@ async function handleStart(
       cfg.fixedOrigin,
       now + STATE_TTL_MS,
       nativeFlow ? null : nonceHash,
-      codeChallenge,
-      nativeFlow ? codeVerifier : null,
+      null,
+      null,
     )
     .run();
 
@@ -1117,10 +1099,8 @@ async function handleStart(
   authorize.searchParams.set("redirect_uri", cfg.redirectUri || "");
   authorize.searchParams.set("state", state);
   authorize.searchParams.set("scope", CAL_SCOPES);
-  authorize.searchParams.set("code_challenge", codeChallenge);
-  authorize.searchParams.set("code_challenge_method", PKCE_METHOD);
 
-  const cookie = `${NONCE_COOKIE}=${nonce}.${codeVerifier}; Path=${NONCE_COOKIE_PATH}; Max-Age=${Math.floor(
+  const cookie = `${NONCE_COOKIE}=${nonce}; Path=${NONCE_COOKIE_PATH}; Max-Age=${Math.floor(
     STATE_TTL_MS / 1000,
   )}; HttpOnly; Secure; SameSite=Lax`;
 
@@ -1165,27 +1145,18 @@ async function handleCallback(
   const returnTarget = consumed.returnTarget;
 
   // Fail closed: web flows require the same browser that started the flow
-  // (nonce cookie hash) and the PKCE verifier from that cookie. Native flows
-  // (nonce_hash NULL, started from the Capacitor shell) complete in the system
-  // browser or via App Links — a different cookie jar — so the verifier is
-  // read from the consumed state row instead. The state row is already consumed
-  // above, so a rejected or completed callback cannot be replayed.
-  let codeVerifier: string | null;
-  if (consumed.nonceHash === null) {
-    codeVerifier = consumed.codeVerifier;
-    if (!codeVerifier) {
-      return errorJson(400, "invalid_state", "OAuth native binding missing");
-    }
-  } else {
-    const binding = await verifyBrowserBinding(
+  // (nonce cookie hash). Native flows (nonce_hash NULL, started from the
+  // Capacitor shell) complete in the system browser or via App Links — a
+  // different cookie jar — so they carry no nonce. The state row is already
+  // consumed above, so a rejected or completed callback cannot be replayed.
+  if (consumed.nonceHash !== null) {
+    const ok = await verifyBrowserBinding(
       readCookie(request, NONCE_COOKIE),
       consumed.nonceHash,
-      consumed.codeChallenge,
     );
-    if (!binding.ok || !binding.codeVerifier) {
+    if (!ok) {
       return errorJson(400, "invalid_nonce", "OAuth browser binding check failed");
     }
-    codeVerifier = binding.codeVerifier;
   }
 
   if (providerError) {
@@ -1206,7 +1177,7 @@ async function handleCallback(
 
   let stage = "exchange_failed";
   try {
-    const tokens = await exchangeCode(cfg, code, codeVerifier);
+    const tokens = await exchangeCode(cfg, code, null);
 
     stage = "profile_failed";
     const me = await calApiGet(tokens.access_token, "/me");

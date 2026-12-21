@@ -117,8 +117,8 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-describe("native (Capacitor) OAuth flow — server-side PKCE verifier", () => {
-  test("start?return=native stores the verifier server-side, sets NO cookie, state ends .native", async () => {
+describe("native (Capacitor) OAuth flow — server-side state, no cookie binding", () => {
+  test("start?return=native stores state server-side, sets NO cookie, state ends .native", async () => {
     const { sqlite, d1 } = makeDb();
     const env = makeEnv(d1);
     const res = await route(env, "/api/cal/oauth/start?return=native", { token: TOKEN_A });
@@ -132,27 +132,22 @@ describe("native (Capacitor) OAuth flow — server-side PKCE verifier", () => {
       .query("SELECT nonce_hash, code_verifier, code_challenge FROM nl_cal_states WHERE state = ?")
       .get(state) as { nonce_hash: string | null; code_verifier: string | null; code_challenge: string | null };
     expect(row.nonce_hash).toBeNull();
-    expect(row.code_verifier).toBeTruthy();
-    expect(row.code_challenge).toBeTruthy();
+    expect(row.code_verifier).toBeNull();
+    expect(row.code_challenge).toBeNull();
   });
 
-  test("native callback completes WITHOUT any cookie: exchange uses the stored verifier, connection lands, redirect is the scheme return", async () => {
+  test("native callback completes WITHOUT any cookie: exchange carries NO code_verifier, connection lands, redirect is the scheme return", async () => {
     const { sqlite, d1 } = makeDb();
     const env = makeEnv(d1);
     const start = await route(env, "/api/cal/oauth/start?return=native", { token: TOKEN_A });
     const state = new URL(((await start.json()) as { authorizeUrl: string }).authorizeUrl).searchParams.get("state") || "";
-    const storedVerifier = (
-      sqlite.query("SELECT code_verifier FROM nl_cal_states WHERE state = ?").get(state) as { code_verifier: string }
-    ).code_verifier;
-    expect(storedVerifier).toBeTruthy();
-
     const res = await route(env, `/api/cal/oauth/callback?state=${encodeURIComponent(state)}&code=cal-code-123`, {});
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toContain("notarylog://oauth/return");
 
     const exchange = fetchCalls.find((c) => c.url === "https://api.cal.com/v2/auth/oauth2/token");
     expect(exchange).toBeTruthy();
-    expect(exchange!.body).toContain(`"code_verifier":"${storedVerifier}"`);
+    expect(exchange!.body).not.toContain("code_verifier");
     const conn = sqlite.query("SELECT user_id, username FROM nl_cal_connections").get() as { user_id: string; username: string } | undefined;
     expect(conn?.user_id).toBe("user_a");
     expect(conn?.username).toBe("alice-cal");
