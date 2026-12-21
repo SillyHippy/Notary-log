@@ -2554,6 +2554,15 @@ export function Settings() {
             Features & Compliance Guide
           </Link>
           <span>·</span>
+          <a
+            href="https://github.com/SillyHippy/Notary-log/releases/tag/android-0.01"
+            target="_blank"
+            rel="noreferrer"
+            className="text-primary hover:underline"
+          >
+            Get the Android app
+          </a>
+          <span>·</span>
           <Link href="/privacy" className="text-primary hover:underline">
             Privacy Policy
           </Link>
