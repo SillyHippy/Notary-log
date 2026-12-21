@@ -7,6 +7,8 @@ vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: () => {} }) }));
 import {
   CAL_SETUP_SECTION_ID,
   CAL_SETUP_COLLAPSE_MIGRATION_KEY,
+  SETTINGS_COLLAPSE_MIGRATION_V2_KEY,
+  DEFAULT_COLLAPSED_SECTIONS,
   seedCalSetupDefaultCollapsed,
   applySectionToggle,
   CalSetupCardShell,
@@ -59,11 +61,19 @@ afterEach(() => {
 });
 
 describe('Cal setup card default-collapsed seeding (one-time migration)', () => {
-  it('seeds cal-setup into the collapsed set on first visit on a Cal host', () => {
+  it('seeds the default-collapsed layout on first visit on a Cal host', () => {
     const ids = seedCalSetupDefaultCollapsed(true);
-    expect(ids).toContain(CAL_SETUP_SECTION_ID);
-    expect(readStored()).toContain(CAL_SETUP_SECTION_ID);
+    expect(ids).toEqual(DEFAULT_COLLAPSED_SECTIONS);
+    expect(readStored()).toEqual(DEFAULT_COLLAPSED_SECTIONS);
+    expect(localStorage.getItem(SETTINGS_COLLAPSE_MIGRATION_V2_KEY)).toBe('1');
     expect(localStorage.getItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY)).toBe('1');
+  });
+
+  it('keeps the core working sections open — data-integrity, backup-restore, notary-profile are never seeded', () => {
+    const ids = seedCalSetupDefaultCollapsed(true);
+    expect(ids).not.toContain('data-integrity');
+    expect(ids).not.toContain('backup-restore');
+    expect(ids).not.toContain('notary-profile');
   });
 
   it('runs only once — after the migration flag is set, later loads keep user state', () => {
@@ -77,6 +87,7 @@ describe('Cal setup card default-collapsed seeding (one-time migration)', () => 
   it('does not seed or set the migration flag when calHost is false', () => {
     const ids = seedCalSetupDefaultCollapsed(false);
     expect(ids).toEqual([]);
+    expect(localStorage.getItem(SETTINGS_COLLAPSE_MIGRATION_V2_KEY)).toBeNull();
     expect(localStorage.getItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY)).toBeNull();
     expect(localStorage.getItem(COLLAPSED_KEY)).toBeNull();
   });
@@ -84,7 +95,7 @@ describe('Cal setup card default-collapsed seeding (one-time migration)', () => 
   it('preserves other already-collapsed section ids', () => {
     localStorage.setItem(COLLAPSED_KEY, JSON.stringify(['data-integrity']));
     const ids = seedCalSetupDefaultCollapsed(true);
-    expect(ids).toEqual(['data-integrity', CAL_SETUP_SECTION_ID]);
+    expect(ids).toEqual(['data-integrity', ...DEFAULT_COLLAPSED_SECTIONS]);
   });
 });
 

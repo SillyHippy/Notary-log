@@ -46,7 +46,24 @@ function StepIcon({ state }: { state: StepState }) {
 
 export const CAL_SETUP_SECTION_ID = 'cal-setup';
 export const CAL_SETUP_COLLAPSE_MIGRATION_KEY = 'notary-cal-setup-collapse-v1';
+export const SETTINGS_COLLAPSE_MIGRATION_V2_KEY = 'notary-settings-collapse-v2';
 const COLLAPSED_SECTIONS_LS_KEY = 'notary-settings-collapsed';
+
+/**
+ * Owner-approved default layout (2026-12-21): core working sections stay open
+ * (data-integrity, backup-restore, notary-profile — not seeded here); set-once
+ * sections default collapsed on Cal hosts.
+ */
+export const DEFAULT_COLLAPSED_SECTIONS: readonly string[] = [
+  CAL_SETUP_SECTION_ID,
+  'cal-scheduling',
+  'client-intake',
+  'journal-compliance',
+  'security-appearance',
+  'default-fees',
+  'stamp-fee',
+  'seal-logo',
+];
 
 function readCollapsedSections(): string[] {
   try {
@@ -58,19 +75,32 @@ function readCollapsedSections(): string[] {
 }
 
 /**
- * One-time migration (localStorage key: notary-cal-setup-collapse-v1):
- * on a Cal host, seed the Cal scheduling card into the collapsed set on
- * first visit so it defaults collapsed like the other settings cards.
- * Safe to call on every load — only acts once, and only when calHost.
+ * One-time migrations on Cal hosts (localStorage keys:
+ * notary-settings-collapse-v2, notary-cal-setup-collapse-v1):
+ * v2 seeds the owner-approved default-collapsed layout once — safe to call on
+ * every load: acts only once, adds ids without removing user choices, and
+ * never acts when calHost is false.
  */
 export function seedCalSetupDefaultCollapsed(calHost: boolean): string[] {
   try {
     if (!calHost) return readCollapsedSections();
-    if (localStorage.getItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY)) return readCollapsedSections();
-    localStorage.setItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY, '1');
     const ids = readCollapsedSections();
-    if (!ids.includes(CAL_SETUP_SECTION_ID)) ids.push(CAL_SETUP_SECTION_ID);
-    localStorage.setItem(COLLAPSED_SECTIONS_LS_KEY, JSON.stringify(ids));
+    if (!localStorage.getItem(SETTINGS_COLLAPSE_MIGRATION_V2_KEY)) {
+      localStorage.setItem(SETTINGS_COLLAPSE_MIGRATION_V2_KEY, '1');
+      // Mark the v1 migration done too: cal-setup is in the v2 set, and the
+      // v1 branch must never re-collapse a card the user expanded later.
+      localStorage.setItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY, '1');
+      for (const id of DEFAULT_COLLAPSED_SECTIONS) {
+        if (!ids.includes(id)) ids.push(id);
+      }
+      localStorage.setItem(COLLAPSED_SECTIONS_LS_KEY, JSON.stringify(ids));
+      return ids;
+    }
+    if (!localStorage.getItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY)) {
+      localStorage.setItem(CAL_SETUP_COLLAPSE_MIGRATION_KEY, '1');
+      if (!ids.includes(CAL_SETUP_SECTION_ID)) ids.push(CAL_SETUP_SECTION_ID);
+      localStorage.setItem(COLLAPSED_SECTIONS_LS_KEY, JSON.stringify(ids));
+    }
     return ids;
   } catch {
     return [];
