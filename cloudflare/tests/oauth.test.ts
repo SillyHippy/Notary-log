@@ -442,30 +442,29 @@ describe("start + callback", () => {
     expect(body.connected).toBe(true);
   });
 
-  test("same Cal username owned by another account is never transferred", async () => {
+  test("OAuth proves ownership: same Cal profile reconnecting on a new token RECLAIMS it from the stale account", async () => {
     const { d1, sqlite } = makeDb();
     const env = makeEnv(d1);
-    // A connects first.
+    // A (old device token) connects first.
     const first = await startAndGetState(env, TOKEN_A);
     await route(env, `/api/cal/oauth/callback?code=c1&state=${encodeURIComponent(first.state)}`);
-    const aBefore = sqlite.query("SELECT * FROM nl_cal_connections WHERE user_id='user_a'").get() as Record<string, unknown>;
+    expect(sqlite.query("SELECT username FROM nl_cal_connections WHERE user_id='user_a'").get()).toBeTruthy();
 
-    // B tries to connect with the same Cal profile.
+    // B (same Cal person, new device/token) connects with the same Cal profile.
     installFetch(defaultCalHandler);
     const second = await startAndGetState(env, TOKEN_B);
     const cb = await route(env, `/api/cal/oauth/callback?code=c2&state=${encodeURIComponent(second.state)}`);
     const loc = callbackLocation(cb);
-    expect(loc.searchParams.get("cal")).toBe("oauth_error");
+    expect(loc.searchParams.get("cal")).toBe("connected");
 
-    const bConn = sqlite.query("SELECT * FROM nl_cal_connections WHERE user_id='user_b'").get();
-    expect(bConn).toBeNull();
-    const aAfter = sqlite.query("SELECT * FROM nl_cal_connections WHERE user_id='user_a'").get() as Record<string, unknown>;
-    expect(aAfter.username).toBe(aBefore.username);
-    expect(aAfter.vault).toBe(aBefore.vault);
-    const userA = sqlite.query("SELECT cal_username FROM users WHERE id='user_a'").get() as { cal_username: string };
-    expect(userA.cal_username).toBe("alice-cal");
-    const userB = sqlite.query("SELECT cal_username FROM users WHERE id='user_b'").get() as { cal_username: string | null };
-    expect(userB.cal_username).toBeNull();
+    const bConn = sqlite.query("SELECT username FROM nl_cal_connections WHERE user_id='user_b'").get() as { username: string };
+    expect(bConn.username).toBe("alice-cal");
+    expect(sqlite.query("SELECT * FROM nl_cal_connections WHERE user_id='user_a'").get()).toBeNull();
+    const userA = sqlite.query("SELECT cal_username, slug FROM users WHERE id='user_a'").get() as { cal_username: string | null; slug: string | null };
+    expect(userA.cal_username).toBeNull();
+    expect(userA.slug).toBeNull();
+    const userB = sqlite.query("SELECT cal_username FROM users WHERE id='user_b'").get() as { cal_username: string };
+    expect(userB.cal_username).toBe("alice-cal");
   });
 
   test("failed webhook provision does not update user profile fields or store connection", async () => {

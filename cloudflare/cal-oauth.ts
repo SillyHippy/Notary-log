@@ -728,29 +728,36 @@ async function getConnection(
   );
 }
 
-async function findOwnershipConflict(
+// Cal usernames are globally unique: a claim on the same username by
+// another local row is by definition the SAME Cal person on a stale token
+// (old phone token, re-registered device, test row). OAuth proves ownership,
+// so connecting RECLAIMS the username from those rows instead of failing the
+// connect — parity with the live Zo host (never 409 the OAuth owner).
+async function reclaimCalOwnership(
   env: OAuthEnv,
   ownerId: string,
   username: string,
   providerId: string,
   slug: string,
-): Promise<string | null> {
-  const conn = await env.CAL_DB.prepare(
-    `SELECT user_id FROM nl_cal_connections
-     WHERE user_id != ? AND (lower(username) = ? OR provider_id = ?) LIMIT 1`,
+): Promise<void> {
+  await env.CAL_DB.prepare(
+    `DELETE FROM nl_cal_connections
+     WHERE user_id != ? AND (lower(username) = ? OR provider_id = ?)`,
   )
     .bind(ownerId, username.toLowerCase(), providerId)
-    .first<{ user_id: string }>();
-  if (conn) return "username_taken";
+    .run();
 
-  const user = await env.CAL_DB.prepare(
-    `SELECT id FROM users
-     WHERE id != ? AND (lower(cal_username) = ? OR lower(slug) = ?) LIMIT 1`,
+  await env.CAL_DB.prepare(
+    `UPDATE users SET
+       slug = NULL,
+       cal_username = NULL,
+       cal_booking_url = NULL,
+       cal_event_slug = NULL,
+       updated_at = ?
+     WHERE id != ? AND (lower(cal_username) = ? OR lower(slug) = ?)`,
   )
-    .bind(ownerId, username.toLowerCase(), slug)
-    .first<{ id: string }>();
-  if (user) return "username_taken";
-  return null;
+    .bind(new Date().toISOString(), ownerId, username.toLowerCase(), slug)
+    .run();
 }
 
 async function writeConnection(
@@ -1190,16 +1197,13 @@ async function handleCallback(
       return settingsErrorRedirect(cfg, returnTarget, "profile_unusable");
     }
 
-    const conflict = await findOwnershipConflict(
+    await reclaimCalOwnership(
       env,
       user.id,
       profile.username,
       profile.providerId,
       slug,
     );
-    if (conflict) {
-      return settingsErrorRedirect(cfg, returnTarget, conflict);
-    }
 
     const existing = await getConnection(env, user.id);
     const webhookSecret =
@@ -1279,16 +1283,13 @@ async function handleSync(
     if (!isValidSlug(slug)) {
       return errorJson(409, "reconnect_required", "Cal username cannot be used as a slug");
     }
-    const conflict = await findOwnershipConflict(
+    await reclaimCalOwnership(
       env,
       user.id,
       profile.username,
       profile.providerId,
       slug,
     );
-    if (conflict) {
-      return errorJson(409, "reconnect_required", "Cal username belongs to another account");
-    }
 
     stage = "webhook_failed";
     const webhookSecret =
@@ -1481,14 +1482,7 @@ async function handleBindingPost(
     return reconnect();
   }
 
-  const conflict = await findOwnershipConflict(
-    env,
-    user.id,
-    username,
-    vault.providerId,
-    slug,
-  );
-  if (conflict) return reconnect();
+  await reclaimCalOwnership(env, user.id, username, vault.providerId, slug);
 
   const normalized: VaultData = {
     ...vault,
