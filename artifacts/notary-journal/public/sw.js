@@ -1,4 +1,4 @@
-const CACHE_NAME = 'notary-journal-v19';
+const CACHE_NAME = 'notary-journal-v20';
 
 const PRECACHE_ASSETS = [
   '/',

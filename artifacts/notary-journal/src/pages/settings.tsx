@@ -2062,12 +2062,14 @@ export function Settings() {
               />
             </CardContent>
             )}
+            {!collapsedSections.has('security-appearance') && (
             <CardFooter className="bg-muted/30 border-t px-6 py-4">
               <Button type="submit" disabled={isSaving} className="gap-2" data-testid="button-save-settings">
                 <Save className="w-4 h-4" />
                 {isSaving ? 'Saving...' : 'Save Settings'}
               </Button>
             </CardFooter>
+            )}
           </Card>
         </form>
       </Form>
@@ -2358,11 +2360,13 @@ export function Settings() {
           ))}
         </CardContent>
         )}
+        {!collapsedSections.has('default-fees') && (
         <CardFooter className="bg-muted/30 border-t px-6 py-4">
           <Button onClick={handleSaveDefaultFees} disabled={savingFees} className="gap-2" data-testid="button-save-default-fees">
             <Save className="w-4 h-4" /> {savingFees ? 'Saving...' : 'Save Default Fees'}
           </Button>
         </CardFooter>
+        )}
       </Card>
 
       <Card>
@@ -2400,11 +2404,13 @@ export function Settings() {
           </div>
         </CardContent>
         )}
+        {!collapsedSections.has('stamp-fee') && (
         <CardFooter className="bg-muted/30 border-t px-6 py-4">
           <Button onClick={handleSaveStampFee} disabled={savingStampFee} className="gap-2" data-testid="button-save-stamp-fee">
             <Save className="w-4 h-4" /> {savingStampFee ? 'Saving...' : 'Save stamp fee'}
           </Button>
         </CardFooter>
+        )}
       </Card>
 
       {/* ── Notary Seal or Logo Card ───────────────────────────────── */}
